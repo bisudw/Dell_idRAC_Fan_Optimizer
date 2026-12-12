@@ -124,7 +124,25 @@ async def test_end_to_end_learn_then_optimize():
     temps, noise, _ = await run(opt, hw, 30, 65)
     target = load_target(65, cfg.optimizer.target_idle, cfg.optimizer.target_load)
     assert temps.mean() <= target + 1.0
+    # Confidence is neutral until 10 checks: require real validation, not the default.
+    assert opt.last_info["checks"] >= 10
     assert opt.last_info["confidence"] > 0.8
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scale", [3.0, 0.33])
+async def test_wrong_model_still_holds_target(scale):
+    """A model whose fan gains are 3x too strong or 3x too weak must still keep the
+    CPU at target: the observer offset acts as integral action, so model error may
+    cost noise but never cooling."""
+    cfg = AppConfig()
+    hw = MockBackend(HardwareConfig(), seed=3); hw.manual_clock = True
+    opt = OptimizedMode(); opt.set_model(true_model(hw, scale))
+    temps, _, pcts = await run(opt, hw, 40, 80)
+    target = load_target(80, cfg.optimizer.target_idle, cfg.optimizer.target_load)
+    assert temps.max() <= target + 2.5 and temps.max() < cfg.safety.auto_at
+    assert abs(temps[-60:].mean() - target) < 1.5
+    assert np.ptp(pcts[-60:], axis=0).max() <= 8  # no limit cycle
 
 
 def test_solver_prefers_fans_near_hot_socket():

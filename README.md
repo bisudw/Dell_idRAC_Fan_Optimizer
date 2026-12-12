@@ -66,7 +66,10 @@ Or build once (`npm run build`) and open http://localhost:8080 — the backend s
 Tips:
 
 - Set `sim_speed = 20.0` in a copy of the config to make the simulator 20× faster
-  (Learn with min/max settle 30/60 s then finishes in ~15 min).
+  (Learn with min/max settle 30/45 s then finishes in ~13 min). Learn timers use
+  wall-clock time, so at 20× the learned time constants look ~20× shorter (clamped
+  to 10 s) and the gains are noisier (few samples per phase). This is only a UI demo;
+  the accuracy figures come from the 1× tests.
 - Manual page → *Simulator workload* fixes the simulated CPU load.
 - If `npm install` fails with `UNABLE_TO_VERIFY_LEAF_SIGNATURE` (antivirus/proxy TLS
   inspection), run `$env:NODE_USE_SYSTEM_CA = "1"` first so Node trusts the Windows
@@ -115,7 +118,8 @@ ipmitool raw 0x30 0x30 0x01 0x01         # emergency: give fans back to iDRAC by
 1. Let the server idle or run a steady load. Learn needs stable conditions.
 2. Open **Learn** and start with the defaults (base 30 %, step 30 %, settle 240–600 s).
    It takes about 1.5 h on the real machine. All safety rules stay active; a safety
-   override aborts the run.
+   override aborts the run. Learn measures the CPU rise **above inlet** (low-passed),
+   so room/AC temperature swings do not show up as fake fan effects.
 3. When the model is clean (no warnings), the controller switches to **Optimized**
    automatically. If there are warnings, it stays on Curve and you decide.
 4. Use **Compare** to run Curve vs Optimized A/B (e.g. 2 × 20 min, repeats 2) and
@@ -126,12 +130,15 @@ ipmitool raw 0x30 0x30 0x01 0x01         # emergency: give fans back to iDRAC by
 - **Model:** steady-state temperature per socket `T_ss = c + G·u`. Here `u` is the
   per-fan duty, `G` comes from Learn, and `c` is an offset tracked online by a
   disturbance observer. The observer absorbs load, inlet temperature and model error.
-- **Target:** per socket, from `target_idle` at 0 % load to `target_load` at 100 % load,
+- **Target:** per socket, from `target_idle` at ≤ 10 % load to `target_load` at ≥ 70 % load,
   capped at `auto_at − margin`.
 - **Solve:** minimise Σ(rpm/1000)^5, a loudness proxy that heavily penalises one fast
   fan, subject to `c + G·u ≤ target` and `min_pct ≤ u ≤ 100`.
 - **Validate:** each prediction is checked about 120 s later. Confidence drops if
   predictions miss, and then the curve becomes the floor.
+- **Robust to model error:** the observer offset works like integral action. Tests
+  run with fan gains 3× too strong and 3× too weak still hold the target; a bad model
+  costs noise, not cooling. The safety layer (auto/emergency) is independent of it.
 
 In the simulator it runs **2–5 dB quieter than the curve** at the same or lower temperatures.
 
