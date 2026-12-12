@@ -220,6 +220,117 @@ class Storage:
 
         return await self._run(_q)
 
+    # ---------------------------------------------------------------- models
+    async def save_model(self, kind: str, data: dict[str, Any], activate: bool) -> int:
+        def _ins() -> int:
+            with self._connect() as conn:
+                if activate:
+                    conn.execute("UPDATE models SET active=0")
+                cur = conn.execute(
+                    "INSERT INTO models(created_ts,kind,data_json,active) VALUES (?,?,?,?)",
+                    (time.time(), kind, json.dumps(data), 1 if activate else 0),
+                )
+                conn.commit()
+                return int(cur.lastrowid)
+
+        return await self._run(_ins)
+
+    async def activate_model(self, model_id: int) -> bool:
+        def _upd() -> bool:
+            with self._connect() as conn:
+                if not conn.execute("SELECT 1 FROM models WHERE id=?", (model_id,)).fetchone():
+                    return False
+                conn.execute("UPDATE models SET active = (id = ?)", (model_id,))
+                conn.commit()
+                return True
+
+        return await self._run(_upd)
+
+    async def get_model(self, model_id: int | None = None) -> dict[str, Any] | None:
+        """A model row by id, or the active one when id is None."""
+        def _q():
+            with self._connect() as conn:
+                if model_id is None:
+                    row = conn.execute("SELECT * FROM models WHERE active=1 ORDER BY id DESC LIMIT 1").fetchone()
+                else:
+                    row = conn.execute("SELECT * FROM models WHERE id=?", (model_id,)).fetchone()
+            if not row:
+                return None
+            return {"id": row["id"], "created_ts": row["created_ts"], "kind": row["kind"],
+                    "active": bool(row["active"]), "data": json.loads(row["data_json"])}
+
+        return await self._run(_q)
+
+    async def list_models(self) -> list[dict[str, Any]]:
+        def _q():
+            with self._connect() as conn:
+                rows = conn.execute("SELECT id,created_ts,kind,active,data_json FROM models ORDER BY id DESC").fetchall()
+            out = []
+            for r in rows:
+                d = json.loads(r["data_json"])
+                out.append({"id": r["id"], "created_ts": r["created_ts"], "kind": r["kind"],
+                            "active": bool(r["active"]), "G": d.get("G"), "quality": d.get("quality")})
+            return out
+
+        return await self._run(_q)
+
+    # ----------------------------------------------------------- experiments
+    async def create_experiment(self, name: str, config: dict[str, Any]) -> int:
+        def _ins() -> int:
+            with self._connect() as conn:
+                cur = conn.execute(
+                    "INSERT INTO experiments(name,started_ts,config_json,results_json) VALUES (?,?,?,?)",
+                    (name, time.time(), json.dumps(config), json.dumps({"arms": [], "status": "running"})),
+                )
+                conn.commit()
+                return int(cur.lastrowid)
+
+        return await self._run(_ins)
+
+    async def update_experiment(self, exp_id: int, results: dict[str, Any], ended: bool) -> None:
+        def _upd():
+            with self._connect() as conn:
+                conn.execute(
+                    "UPDATE experiments SET results_json=?, ended_ts=? WHERE id=?",
+                    (json.dumps(results), time.time() if ended else None, exp_id),
+                )
+                conn.commit()
+
+        await self._run(_upd)
+
+    async def get_experiment(self, exp_id: int) -> dict[str, Any] | None:
+        def _q():
+            with self._connect() as conn:
+                r = conn.execute("SELECT * FROM experiments WHERE id=?", (exp_id,)).fetchone()
+            if not r:
+                return None
+            return {"id": r["id"], "name": r["name"], "started_ts": r["started_ts"], "ended_ts": r["ended_ts"],
+                    "config": json.loads(r["config_json"]), "results": json.loads(r["results_json"] or "{}")}
+
+        return await self._run(_q)
+
+    async def list_experiments(self) -> list[dict[str, Any]]:
+        def _q():
+            with self._connect() as conn:
+                rows = conn.execute("SELECT id FROM experiments ORDER BY id DESC LIMIT 100").fetchall()
+            return [r["id"] for r in rows]
+
+        ids = await self._run(_q)
+        return [e for e in [await self.get_experiment(i) for i in ids] if e]
+
+    async def window_values(self, keys: list[str], from_ts: float, to_ts: float) -> dict[str, list[float]]:
+        """Raw values per key in [from_ts, to_ts], for experiment statistics."""
+        def _q():
+            out: dict[str, list[float]] = {k: [] for k in keys}
+            with self._connect() as conn:
+                for k in keys:
+                    out[k] = [r[0] for r in conn.execute(
+                        "SELECT value FROM samples WHERE key=? AND ts>=? AND ts<=?", (k, from_ts, to_ts))]
+            return out
+
+        await self.flush()
+        return await self._run(_q)
+
     def _pick_table(self, from_ts: float, to_ts: float, res: str) -> str:
         span = to_ts - from_ts
         if res == "raw":

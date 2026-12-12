@@ -25,13 +25,15 @@ from fancontrol.alerts import AlertDispatcher
 from fancontrol.codes import MODE_CODES, SAFETY_CODES, safety_code_from_flags
 from fancontrol.collector import Collector
 from fancontrol.config import AppConfig, RuntimeOverrides
+from fancontrol.experiments import ExperimentRunner
 from fancontrol.hardware.base import FanCommand, FanReading, HardwareBackend, SensorSnapshot
 from fancontrol.model.acoustics import combined_noise_db
+from fancontrol.model.thermal import ThermalModel
 from fancontrol.modes.base import ControlMode, EngineContext, ModeDecision, ModeName
 from fancontrol.modes.curve import CurveMode
 from fancontrol.modes.emergency import EmergencyMode
 from fancontrol.modes.idrac_auto import IdracAutoMode
-from fancontrol.modes.learn import LearnMode
+from fancontrol.modes.learn import LearnMode, LearnParams
 from fancontrol.modes.manual import ManualMode
 from fancontrol.modes.optimized import OptimizedMode
 from fancontrol.safety import SafetyDecision, SafetyFlag, SafetyMonitor, SlewLimiter
@@ -82,6 +84,10 @@ class Engine:
         }
         self.manual: ManualMode = self._modes["manual"]  # type: ignore[assignment]
         self.emergency: EmergencyMode = self._modes["emergency"]  # type: ignore[assignment]
+        self.learn: LearnMode = self._modes["learn"]  # type: ignore[assignment]
+        self.optimized: OptimizedMode = self._modes["optimized"]  # type: ignore[assignment]
+        self.experiments = ExperimentRunner(self)
+        self._learn_forced_load = False
 
         self._requested_mode: ModeName = config.startup.mode
         self._effective_mode: ModeName = "idrac_auto"
@@ -115,6 +121,7 @@ class Engine:
     async def start(self) -> None:
         await self.storage.start()
         await self._load_runtime_settings()
+        await self._load_active_model()
         await self.hw.startup()
         await self.collector.start()
         await self._wait_for_first_reading()
@@ -126,6 +133,7 @@ class Engine:
 
     async def stop(self) -> None:
         self._stop.set()
+        self.experiments.cancel("shutdown")
         tasks = [t for t in (self._control_task, self._broadcast_task) if t]
         for t in tasks:
             t.cancel()
@@ -195,17 +203,98 @@ class Engine:
         self.safety.update_config(cfg.safety)
         self.slew.update_config(cfg.safety)
 
+    # ---------------------------------------------------------------- models
+    async def _load_active_model(self) -> None:
+        row = await self.storage.get_model()
+        if row is None:
+            return
+        try:
+            self.optimized.set_model(ThermalModel.from_dict(row["data"]), row["id"])
+            logger.info("loaded thermal model #%s", row["id"])
+        except Exception:
+            logger.exception("stored model #%s is unreadable; Optimized unavailable", row["id"])
+
+    async def activate_model(self, model_id: int) -> None:
+        row = await self.storage.get_model(model_id)
+        if row is None:
+            raise ValueError("no such model")
+        model = ThermalModel.from_dict(row["data"])
+        if model.fans != self.hw.fan_count:
+            raise ValueError("model fan count does not match hardware")
+        await self.storage.activate_model(model_id)
+        self.optimized.set_model(model, model_id)
+        await self.storage.insert_event("info", "model", f"Model #{model_id} activated")
+
+    async def _finish_learn(self) -> None:
+        """Analyse the recording off the event loop, store the model, pick next mode."""
+        learn = self.learn
+        try:
+            inlet = self.collector.state.latest.inlet_temp
+            model = await asyncio.to_thread(learn.analyze, inlet)
+            model_id = await self.storage.save_model("thermal", model.to_dict(), activate=True)
+            self.optimized.set_model(model, model_id)
+            warnings = model.quality.get("warnings") or []
+            learn.state = "complete"
+            learn.message = f"Model #{model_id} learned" + (f" with warnings: {'; '.join(warnings)}" if warnings else "")
+            await self.storage.insert_event("info", "learn", learn.message, {"model_id": model_id})
+            self._push_event("learn", learn.message, {"model_id": model_id})
+            # A clean model goes straight to work; a doubtful one waits for the operator.
+            if self._effective_mode == "learn":
+                await self.set_mode("curve" if warnings else "optimized", source="learn")
+        except Exception as e:
+            logger.exception("learn analysis failed")
+            learn.state = "failed"
+            learn.message = f"Analysis failed: {e}"
+            await self.storage.insert_event("error", "learn", learn.message)
+            self._push_event("learn", learn.message)
+            if self._effective_mode == "learn":
+                await self.set_mode("curve", source="learn")
+
+    @staticmethod
+    def _learn_params(params: dict[str, Any]) -> LearnParams:
+        p = LearnParams()
+        base = int(params.get("base_pct", p.base_pct))
+        step = int(params.get("step_pct", p.step_pct))
+        if not 20 <= base <= 60 or not 10 <= step <= 50 or base + step > 100:
+            raise ValueError("learn needs 20 <= base_pct <= 60, 10 <= step_pct <= 50, base+step <= 100")
+        p.base_pct, p.step_pct = base, step
+        if "min_settle_s" in params:
+            p.min_settle_s = float(params["min_settle_s"])
+        if "max_settle_s" in params:
+            p.max_settle_s = float(params["max_settle_s"])
+        if not 30 <= p.min_settle_s <= p.max_settle_s <= 1800:
+            raise ValueError("learn needs 30 <= min_settle_s <= max_settle_s <= 1800")
+        return p
+
     # ----------------------------------------------------------------- modes
-    async def set_mode(self, mode: ModeName, params: dict[str, Any] | None = None) -> ModeName:
-        """Switch the active mode. Learn/Optimized fall back to Curve when unavailable."""
+    async def set_mode(self, mode: ModeName, params: dict[str, Any] | None = None,
+                       source: str = "user") -> ModeName:
+        """Switch the active mode. Learn/Optimized fall back to Curve when unavailable.
+
+        `source` is "user" for operator requests; those cancel a running experiment.
+        """
         params = params or {}
+        if source == "user" and self.experiments.running:
+            self.experiments.cancel(f"operator switched to {mode}")
         self._status_note = None
+        if mode == "learn":
+            self.learn.configure(self._learn_params(params))
         if mode in ("learn", "optimized"):
             m = self._modes[mode]
-            reason = getattr(m, "unavailable_reason", lambda: None)()
+            reason = m.unavailable_reason(self.hw.fan_count) if mode == "optimized" else \
+                m.unavailable_reason()  # type: ignore[attr-defined]
             if reason:
                 self._status_note = f"{mode} unavailable ({reason}); using curve"
                 mode = "curve"
+        if self._effective_mode == "learn" and mode != "learn" and self._learn_forced_load:
+            for s in range(self.hw.socket_count):
+                self.hw.set_forced_load(s, None)  # type: ignore[attr-defined]
+            self._learn_forced_load = False
+        if mode == "learn" and self.hw.is_mock and self._effective_mode != "learn":
+            # The simulator's synthetic workload swings constantly; learning needs it steady.
+            for s in range(self.hw.socket_count):
+                self.hw.set_forced_load(s, 50.0)  # type: ignore[attr-defined]
+            self._learn_forced_load = True
         if mode == "manual":
             if "global_pct" in params:
                 self.manual.set_global(int(params["global_pct"]))
@@ -226,10 +315,12 @@ class Engine:
 
     async def set_emergency(self, active: bool) -> None:
         if active:
-            await self.set_mode("emergency")
+            self.experiments.cancel("emergency")
+            await self.set_mode("emergency", source="emergency")
             self._fire_alert("emergency", "Emergency cool activated", None)
         elif self._effective_mode == "emergency":
-            await self.set_mode(self._mode_before_emergency)
+            back = self._mode_before_emergency if self._mode_before_emergency != "learn" else "curve"
+            await self.set_mode(back, source="emergency")
 
     async def apply_manual(self, global_pct: int | None = None, fans: list[int] | None = None) -> None:
         if fans is not None:
@@ -303,6 +394,8 @@ class Engine:
             now=ctx.now,
         )
         cmd = self._resolve_command(ctx, safety_dec)
+        if self._effective_mode == "learn":
+            await self._learn_housekeeping(safety_dec)
         try:
             await self.hw.apply_command(cmd)
             self.slew.note_applied(cmd)
@@ -323,6 +416,21 @@ class Engine:
                 self.slew.note_applied(retry.command)
 
         await self._persist_samples(ctx)
+
+    async def _learn_housekeeping(self, safety_dec: SafetyDecision) -> None:
+        learn = self.learn
+        if safety_dec.skip_mode and learn.state == "running":
+            # 100 % or iDRAC-driven fans would corrupt the step responses.
+            learn.abort(f"safety override: {safety_dec.event_message or 'safety'}")
+        if learn.state == "aborted":
+            await self.storage.insert_event("warning", "learn", learn.message)
+            self._push_event("learn", learn.message)
+            await self.set_mode("curve", source="learn")
+        elif learn.state == "done":
+            learn.state = "analyzing"
+            task = asyncio.create_task(self._finish_learn(), name="learn-analysis")
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
 
     def _resolve_command(self, ctx: EngineContext, safety_dec: SafetyDecision) -> FanCommand:
         self._notify_safety(safety_dec)
@@ -496,6 +604,9 @@ class Engine:
             extra = getattr(self._modes[name], "status_payload", None)
             if callable(extra) and self._effective_mode == name:
                 payload[name] = extra()
+        exp = self.experiments.status_payload()
+        if exp is not None:
+            payload["experiment"] = exp
         return payload
 
     def status_dict(self) -> dict[str, Any]:

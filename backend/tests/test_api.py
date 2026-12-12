@@ -86,6 +86,45 @@ def test_emergency_returns_to_previous_mode(app):
         assert client.get("/api/status").json()["mode"] == "idrac_auto"
 
 
+def test_learn_endpoints(app):
+    with TestClient(app) as client:
+        assert client.post("/api/learn/start", json={"base_pct": 60, "step_pct": 50}).status_code == 400
+        assert client.post("/api/learn/start", json={"base_pct": 90}).status_code == 422
+        assert client.post("/api/learn/cancel").status_code == 409
+        assert client.post("/api/learn/start", json={}).status_code == 200
+        st = client.get("/api/learn/status").json()
+        assert st["active"] and st["estimate_s"] > 0
+        assert client.post("/api/learn/start", json={}).status_code == 409
+        assert client.post("/api/learn/cancel").status_code == 200
+        assert client.get("/api/status").json()["mode"] == "curve"
+
+
+def test_model_and_experiment_endpoints(app):
+    with TestClient(app) as client:
+        assert client.get("/api/model").json()["model"] is None
+        assert client.get("/api/models").json()["models"] == []
+        assert client.post("/api/models/42/activate").status_code == 404
+        # Default spec compares curve vs optimized; no model yet -> refused.
+        assert client.post("/api/experiments", json={}).status_code == 409
+        bad = {"arms": [{"mode": "manual"}, {"mode": "curve"}]}
+        assert client.post("/api/experiments", json=bad).status_code == 422
+        spec = {"arms": [{"mode": "curve", "minutes": 5}, {"mode": "idrac_auto", "minutes": 5}]}
+        r = client.post("/api/experiments", json=spec)
+        assert r.status_code == 200
+        exp_id = r.json()["id"]
+        assert client.post("/api/experiments", json=spec).status_code == 409
+        assert client.get("/api/experiments").json()["running"]["id"] == exp_id
+        assert client.post("/api/experiments/cancel").status_code == 200
+        for _ in range(50):
+            row = client.get(f"/api/experiments/{exp_id}").json()
+            if row["ended_ts"]:
+                break
+            time.sleep(0.1)
+        assert row["results"]["status"] == "cancelled"
+        assert client.get("/api/status").json()["mode"] == "curve"  # restored
+        assert client.get("/api/experiments/9999").status_code == 404
+
+
 def test_metrics(app):
     with TestClient(app) as client:
         text = client.get("/metrics").text

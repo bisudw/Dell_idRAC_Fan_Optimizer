@@ -10,8 +10,8 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, ValidationError
 
 from fancontrol.engine import Engine
+from fancontrol.experiments import ExperimentSpec
 from fancontrol.hardware.mock import MockBackend
-
 # Sample keys are plain identifiers; reject anything else before it reaches SQL.
 _KEY_RE = re.compile(r"^[a-z0-9_]{1,40}$")
 MAX_KEYS = 40
@@ -38,6 +38,13 @@ class SimLoadRequest(BaseModel):
 
 class SettingsBody(BaseModel):
     overrides: dict[str, Any] = Field(default_factory=dict)
+
+
+class LearnRequest(BaseModel):
+    base_pct: int = Field(30, ge=20, le=60)
+    step_pct: int = Field(30, ge=10, le=50)
+    min_settle_s: float = Field(240, ge=30, le=1800)
+    max_settle_s: float = Field(600, ge=30, le=1800)
 
 
 def _check_keys(raw: str) -> list[str]:
@@ -126,4 +133,87 @@ def attach_routes(api: APIRouter, get_engine: Callable[[], Engine]) -> None:
         if not isinstance(eng.hw, MockBackend):
             raise HTTPException(400, "sim/load only available with mock backend")
         eng.hw.set_forced_load(body.socket, body.pct)
+        return {"ok": True}
+
+    # ------------------------------------------------------------- learning
+    @api.get("/learn/status")
+    async def learn_status() -> dict:
+        eng = get_engine()
+        return {"active": eng.effective_mode == "learn", **eng.learn.status_payload(),
+                "estimate_s": eng.learn.params.estimate_s(eng.hw.fan_count)}
+
+    @api.post("/learn/start")
+    async def learn_start(body: LearnRequest) -> dict:
+        eng = get_engine()
+        if eng.effective_mode == "learn" and eng.learn.state in ("running", "analyzing"):
+            raise HTTPException(409, "learning already in progress")
+        if body.base_pct + body.step_pct > 100 or body.min_settle_s > body.max_settle_s:
+            raise HTTPException(400, "base_pct+step_pct must be <= 100 and min_settle_s <= max_settle_s")
+        try:
+            mode = await eng.set_mode("learn", body.model_dump())
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        if mode != "learn":
+            raise HTTPException(409, eng.status_dict()["note"] or "learn unavailable")
+        return {"ok": True}
+
+    @api.post("/learn/cancel")
+    async def learn_cancel() -> dict:
+        eng = get_engine()
+        if eng.effective_mode != "learn":
+            raise HTTPException(409, "not learning")
+        await eng.set_mode("curve")
+        return {"ok": True}
+
+    # --------------------------------------------------------------- models
+    @api.get("/model")
+    async def active_model() -> dict:
+        row = await get_engine().storage.get_model()
+        return {"model": row}
+
+    @api.get("/models")
+    async def models() -> dict:
+        return {"models": await get_engine().storage.list_models()}
+
+    @api.post("/models/{model_id}/activate")
+    async def activate(model_id: int) -> dict:
+        try:
+            await get_engine().activate_model(model_id)
+        except ValueError as e:
+            raise HTTPException(404 if "no such" in str(e) else 400, str(e)) from None
+        return {"ok": True}
+
+    # ---------------------------------------------------------- experiments
+    @api.get("/experiments")
+    async def experiments() -> dict:
+        eng = get_engine()
+        return {"experiments": await eng.storage.list_experiments(),
+                "running": eng.experiments.status_payload()}
+
+    @api.post("/experiments")
+    async def start_experiment(body: ExperimentSpec) -> dict:
+        eng = get_engine()
+        if body.sim_load_pct is not None and not eng.hw.is_mock:
+            raise HTTPException(400, "sim_load_pct only available with mock backend")
+        if eng.effective_mode in ("emergency", "learn"):
+            raise HTTPException(409, f"cannot start an experiment during {eng.effective_mode}")
+        try:
+            exp_id = await eng.experiments.start(body)
+        except ValueError as e:
+            raise HTTPException(409, str(e)) from None
+        return {"ok": True, "id": exp_id}
+
+    @api.get("/experiments/{exp_id}")
+    async def experiment(exp_id: int) -> dict:
+        row = await get_engine().storage.get_experiment(exp_id)
+        if row is None:
+            raise HTTPException(404, "no such experiment")
+        return row
+
+    @api.post("/experiments/cancel")
+    async def cancel_experiment() -> dict:
+        eng = get_engine()
+        if not eng.experiments.running:
+            raise HTTPException(409, "no experiment running")
+        eng.experiments.cancel("cancelled by operator", restore=True)
         return {"ok": True}
