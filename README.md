@@ -85,12 +85,15 @@ cd frontend; npm run build      # includes vue-tsc type check
 ## Install on the R720 (Linux, in-band IPMI)
 
 ```bash
-# On a workstation (or on the server if it has Node): build the dashboard
-cd frontend && npm ci && npm run build
-
-# Copy the repository to the server, then:
+# The built dashboard (frontend/dist) is committed, so the server needs no Node.js.
+git clone https://github.com/bisudw/Dell_idRAC_Fan_Optimizer.git
+cd Dell_idRAC_Fan_Optimizer
 sudo ./deploy/install.sh
 ```
+
+One Python service on port 8080 serves the dashboard, the REST API (`/api`),
+the WebSocket (`/ws`) and Prometheus metrics (`/metrics`). After changing the
+frontend, run `npm run build` and commit `frontend/dist`.
 
 The installer:
 

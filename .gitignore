@@ -2,7 +2,8 @@ __pycache__/
 *.pyc
 .venv/
 node_modules/
-frontend/dist/
+# frontend/dist is committed: the Python service hosts it on the same port,
+# so the server needs no Node.js toolchain.
 *.db
 *.db-wal
 *.db-shm
