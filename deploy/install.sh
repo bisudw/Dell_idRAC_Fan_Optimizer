@@ -110,6 +110,10 @@ for u in fan-control.service fancontrol-bash.service; do
 done
 
 systemctl enable fancontrol.service
+# Clear the start-limit state left by an earlier failed version; otherwise systemd
+# refuses the start ("Start request repeated too quickly"). Starting fancontrol stops
+# the bash fallback via Conflicts=.
+systemctl reset-failed fancontrol.service 2>/dev/null || true
 systemctl restart fancontrol.service
 sleep 3
 if systemctl is-active --quiet fancontrol.service; then
