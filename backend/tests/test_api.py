@@ -64,6 +64,8 @@ def test_invalid_settings_rejected_and_not_persisted(app):
         r = client.put("/api/settings", json={"overrides": {"curve": {"points": "45:18 40:10"}}})
         assert r.status_code == 422
         assert client.get("/api/settings").json()["overrides"] == {}
+        r = client.put("/api/settings", json={"overrides": {"safety": {"back_at": 80}}})
+        assert r.status_code == 422 and "require back_at < auto_at" in r.json()["detail"]
         r = client.put("/api/settings", json={"overrides": {"safety": {"min_pct": 20}}})
         assert r.status_code == 200
         assert client.get("/api/settings").json()["config"]["safety"]["min_pct"] == 20

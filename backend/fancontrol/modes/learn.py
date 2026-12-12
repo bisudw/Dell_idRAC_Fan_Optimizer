@@ -16,6 +16,7 @@ Safety rules stay active; any safety override aborts the run (the engine calls
 from __future__ import annotations
 
 import logging
+import math
 import statistics
 from dataclasses import dataclass, field
 from typing import Any
@@ -23,10 +24,19 @@ from typing import Any
 import numpy as np
 
 from fancontrol.hardware.base import FanCommand
-from fancontrol.model.thermal import ThermalModel, fit_rpm_curve, fit_step
+from fancontrol.model.thermal import ThermalModel, fit_rpm_curve, fit_step, fit_tau_pooled
 from fancontrol.modes.base import EngineContext, ModeDecision, ModeName
 
 logger = logging.getLogger(__name__)
+
+# Inlet readings older than this are not used (IPMI slow loop runs every few seconds).
+INLET_MAX_AGE_S = 30.0
+# Inlet low-pass time constant, near the CPU package thermal time constant.
+INLET_FILTER_TAU_S = 60.0
+# Transients smaller than this (1 degC sensors) carry no usable shape for the tau fit.
+POOL_MIN_DELTA_C = 0.6
+DEFAULT_TAU_S = 60.0
+TAU_MIN_S, TAU_MAX_S = 10.0, 300.0
 
 
 @dataclass
@@ -75,6 +85,9 @@ class LearnMode:
         self._socket_count = 0
         self._start_ts = 0.0
         self._now = 0.0
+        self._use_inlet = False
+        self._inlet_f: float | None = None  # low-passed inlet temperature
+        self._inlet_f_ts = 0.0
         self.result: ThermalModel | None = None
 
     # ------------------------------------------------------------ lifecycle
@@ -94,6 +107,12 @@ class LearnMode:
         self._plan += [Phase("sweep", level=lv) for lv in p.sweep_levels]
         self.phases = []
         self.result = None
+        # Record CPU temperature as rise above inlet when an inlet sensor exists.
+        # CPU temp follows inlet ~1:1, so room/AC swings would otherwise show up as
+        # fake fan effects (a 1-2 C swing is the same size as one fan's effect).
+        self._use_inlet = ctx.snap.inlet_temp is not None
+        self._inlet_f = None
+        self._inlet_f_ts = ctx.now
         self.state = "running"
         self.message = "Baseline: waiting for steady temperatures"
         self._start_ts = ctx.now
@@ -118,8 +137,22 @@ class LearnMode:
                                 note=self.message, bypass_slew=True)
         ph = self.phases[-1]
         temps = [s.temp_c for s in ctx.snap.sockets]
-        if all(t is not None for t in temps) and ctx.snap.fans_ts is not None:
-            ph.samples.append((ctx.now, [float(t) for t in temps],  # type: ignore[arg-type]
+        inlet = ctx.snap.inlet_temp
+        inlet_ok = inlet is not None and (ctx.snap.inlet_ts is None or ctx.now - ctx.snap.inlet_ts < INLET_MAX_AGE_S)
+        # With inlet compensation every sample must have it: mixing absolute and
+        # relative temperatures in one run would corrupt the gains, so skip the tick.
+        if inlet_ok and self._use_inlet:
+            # Low-pass the inlet: the CPU follows room temperature with thermal lag, and
+            # the R720 sensor's 1 C quantisation steps must not appear as CPU steps.
+            if self._inlet_f is None:
+                self._inlet_f = float(inlet)  # type: ignore[arg-type]
+            else:
+                dt = max(0.0, ctx.now - self._inlet_f_ts)
+                self._inlet_f += (1 - math.exp(-dt / INLET_FILTER_TAU_S)) * (float(inlet) - self._inlet_f)  # type: ignore[arg-type]
+            self._inlet_f_ts = ctx.now
+        if all(t is not None for t in temps) and ctx.snap.fans_ts is not None and (inlet_ok or not self._use_inlet):
+            ref = self._inlet_f if self._use_inlet and self._inlet_f is not None else 0.0
+            ph.samples.append((ctx.now, [float(t) - ref for t in temps],  # type: ignore[operator]
                                [f.rpm for f in ctx.snap.fans], [s.load_pct for s in ctx.snap.sockets]))
         if self._phase_complete(ph, ctx.now):
             ph.ended = ctx.now
@@ -239,6 +272,7 @@ class LearnMode:
         steps: list[list[dict[str, Any]]] = []
         fan_map: list[int] = []
         taus: list[list[float]] = [[] for _ in range(n_s)]
+        pooled: list[list[tuple[np.ndarray, np.ndarray]]] = [[] for _ in range(n_s)]
         for i in range(n_f):
             trio = self._pair(i)
             if trio is None:
@@ -254,6 +288,12 @@ class LearnMode:
                 G[s][i] = min(0.0, fit.gain)  # a fan can't heat a CPU; positive = noise
                 if fit.tau_s and fit.r2 and fit.r2 > 0.6 and fit.gain < -0.01:
                     taus[s].append(fit.tau_s)
+                # Normalised step-up and recovery transients for the pooled tau fit.
+                for ph, start, end in ((step, a, b), (post, b, c)):
+                    if abs(end - start) >= POOL_MIN_DELTA_C and len(ph.samples) >= 8:  # type: ignore[operator]
+                        tt = np.array([x[0] for x in ph.samples])
+                        yy = np.array([x[1][s] for x in ph.samples])
+                        pooled[s].append((tt - tt[0], (yy - start) / (end - start)))  # type: ignore[operator]
                 fits.append({**fit.__dict__, "timed_out": step.timed_out})
             steps.append(fits)
             # The RPM sensor that rose most during this step belongs to IPMI fan i.
@@ -279,16 +319,23 @@ class LearnMode:
             warnings.append("Some phases hit the settle timeout before temperatures were steady")
         if len(set(fan_map)) != n_f:
             warnings.append("Fan index to RPM sensor mapping is ambiguous")
+        tau_s = []
+        for s in range(n_s):
+            pf = fit_tau_pooled(pooled[s])
+            tau = pf[0] if pf else (float(np.median(taus[s])) if taus[s] else DEFAULT_TAU_S)
+            # The optimizer's observer divides by tau: keep it in a physical range.
+            tau_s.append(min(TAU_MAX_S, max(TAU_MIN_S, tau)))
         return ThermalModel(
             sockets=n_s,
             fans=n_f,
             G=G,
-            tau_s=[float(np.median(t)) if t else 60.0 for t in taus],
+            tau_s=tau_s,
             base_pct=p.base_pct,
             rpm_fit=rpm_fit,
             fan_map=fan_map,
             inlet_c=inlet_c,
             quality={"load_std": load_std, "mean_load": statistics.fmean(loads) if loads else None,
-                     "warnings": warnings, "duration_s": self._now - self._start_ts},
+                     "warnings": warnings, "duration_s": self._now - self._start_ts,
+                     "inlet_compensated": self._use_inlet},
             steps=steps,
         )

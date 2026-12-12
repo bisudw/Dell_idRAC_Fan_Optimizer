@@ -66,6 +66,9 @@ class MockBackend:
         self._T = np.full(self.socket_count, 40.0)
         self._T_inlet = 24.0
         self._phase = self._rng.random() * math.pi * 2
+        # Room temperature swing (tests raise it to mimic AC cycling).
+        self.inlet_amp_c = 1.5
+        self.inlet_period_s = 1200 * math.pi  # ~63 min
 
         self._pwm = np.full(self.fan_count, 40.0)  # iDRAC-ish start
         self._rpm = RPM_MIN + RPM_PER_PCT * self._pwm
@@ -141,7 +144,7 @@ class MockBackend:
         return PartialSnapshot(
             ts=ts,
             sockets=None if self.faults.sensor_timeout else self._socket_readings(ts),
-            inlet_temp=round(self._T_inlet, 1),
+            inlet_temp=float(round(self._T_inlet)),  # R720 inlet sensor reports whole degrees
             exhaust_temp=round(float(self._T.mean()) - 8.0, 1),
             inlet_ts=ts,
             exhaust_ts=ts,
@@ -197,7 +200,7 @@ class MockBackend:
     def _step(self, dt: float) -> None:
         self._sim_time += dt
         self._update_workload()
-        self._T_inlet = 24.0 + 1.5 * math.sin(self._sim_time / 600 + self._phase)
+        self._T_inlet = 24.0 + self.inlet_amp_c * math.sin(2 * math.pi * self._sim_time / self.inlet_period_s + self._phase)
         if not self._manual_mode:
             # iDRAC's own loop: roughly 30-60 % depending on temperature.
             self._pwm[:] = min(60.0, max(30.0, 30.0 + (float(self._T.max()) - 50.0) * 1.5))

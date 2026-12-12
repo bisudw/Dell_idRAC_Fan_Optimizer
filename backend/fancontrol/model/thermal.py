@@ -103,6 +103,31 @@ def fit_step(t: np.ndarray, y: np.ndarray, step_pct: float, baseline: float, fin
         return StepFit(gain=gain, tau_s=None, dead_s=None, delta_c=delta)
 
 
+def fit_tau_pooled(responses: list[tuple[np.ndarray, np.ndarray]]) -> tuple[float, float] | None:
+    """Fit one (tau, dead time) to several normalised step responses of one socket.
+
+    Each response is (t from step start, y scaled so 0 = start level, 1 = final level).
+    A single step with a ~1 degC change on a 1 degC sensor gives a poor fit; pooling
+    all steps of the socket averages the quantisation noise out. Returns None if
+    there is too little data or the fit fails.
+    """
+    if not responses:
+        return None
+    t = np.concatenate([r[0] for r in responses])
+    y = np.concatenate([r[1] for r in responses])
+    if len(t) < 20:
+        return None
+    try:
+        from scipy.optimize import curve_fit
+
+        span = float(t.max()) or 1.0
+        popt, _ = curve_fit(lambda x, tau, dead: first_order_response(x, 1.0, tau, dead), t, y,
+                            p0=(min(60.0, span / 4), 2.0), bounds=([1.0, 0.0], [span, span / 2]), maxfev=4000)
+        return float(popt[0]), float(popt[1])
+    except Exception:
+        return None
+
+
 def fit_rpm_curve(pcts: list[float], rpms: list[float]) -> list[float]:
     """Least-squares quadratic rpm(pct); falls back to linear when ill-conditioned."""
     x = np.asarray(pcts, dtype=float)

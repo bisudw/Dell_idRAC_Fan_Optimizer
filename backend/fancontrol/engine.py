@@ -134,6 +134,10 @@ class Engine:
     async def stop(self) -> None:
         self._stop.set()
         self.experiments.cancel("shutdown")
+        if self.experiments.task is not None and not self.experiments.task.done():
+            # Let it record "cancelled" while storage is still open, but never hold up
+            # the iDRAC-auto restore below for long.
+            await asyncio.wait({self.experiments.task}, timeout=5)
         tasks = [t for t in (self._control_task, self._broadcast_task) if t]
         for t in tasks:
             t.cancel()

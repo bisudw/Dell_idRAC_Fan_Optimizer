@@ -145,6 +145,51 @@ def test_coretemp_per_hwmon_socket(tmp_path):
     assert socks[1].core_max_c == 60.0
 
 
+@pytest.mark.asyncio
+async def test_ipmi_reasserts_manual_mode(monkeypatch):
+    """If the BMC is switched to auto behind our back, manual mode is re-asserted
+    within 30 s and the speed re-sent (otherwise speed commands are ignored)."""
+    import fancontrol.hardware.ipmi as ipmi_mod
+
+    backend = IpmiBackend(HardwareConfig())
+    backend.fan_control_supported = True
+    calls: list[str] = []
+
+    async def mode(*, auto: bool) -> None:
+        calls.append("auto" if auto else "manual")
+
+    async def set_all(pct: int) -> None:
+        calls.append(f"set{pct}")
+
+    monkeypatch.setattr(backend, "_raw_fan_mode", mode)
+    monkeypatch.setattr(backend, "_raw_set_all", set_all)
+    clock = [1000.0]
+    monkeypatch.setattr(ipmi_mod.time, "time", lambda: clock[0])
+
+    from fancontrol.hardware.base import FanCommand
+    await backend.apply_command(FanCommand(kind="global_pct", global_pct=30))
+    assert calls == ["manual", "set30"]
+    clock[0] += 10
+    await backend.apply_command(FanCommand(kind="global_pct", global_pct=30))
+    assert calls == ["manual", "set30"]  # nothing new within 30 s
+    clock[0] += 25
+    await backend.apply_command(FanCommand(kind="global_pct", global_pct=30))
+    assert calls == ["manual", "set30", "manual", "set30"]
+
+
+def test_port_check_detects_busy_port():
+    import socket
+
+    from fancontrol.__main__ import _port_free
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        s.listen(1)
+        port = s.getsockname()[1]
+        assert not _port_free("127.0.0.1", port)
+    assert _port_free("127.0.0.1", port)
+
+
 def test_mode_codes_stable():
     assert MODE_CODES["curve"] == 1
     assert MODE_CODES["idrac_auto"] == 0

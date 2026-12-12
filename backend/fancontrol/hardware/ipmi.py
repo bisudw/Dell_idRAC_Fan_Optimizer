@@ -73,6 +73,7 @@ class IpmiBackend:
         self._cpu_to_socket: dict[int, int] = {}
         self._sdr_args: list[str] = []  # ["-S", cache] once the SDR cache exists
         self._last_auto_ts = 0.0
+        self._last_manual_ts = 0.0
 
     @property
     def consecutive_fan_cmd_failures(self) -> int:
@@ -371,10 +372,23 @@ class IpmiBackend:
         self._last_fan_pcts = None
         self._last_auto_ts = time.time()
 
+    async def _ensure_manual(self) -> None:
+        """Enable manual mode on transition and re-assert it every 30 s.
+
+        Something outside this process (a BMC reset, another tool, a second instance
+        exiting) can switch the BMC back to auto; speed commands are then ignored and
+        we would believe we control fans that iDRAC is driving. Re-asserting closes
+        that gap; the speeds are re-sent right after.
+        """
+        if self._manual_mode and time.time() - self._last_manual_ts < 30.0:
+            return
+        await self._raw_fan_mode(auto=False)
+        self._manual_mode = True
+        self._last_manual_ts = time.time()
+        self._last_fan_pcts = None  # force the speed commands that follow
+
     async def _set_global_pct(self, pct: int) -> None:
-        if not self._manual_mode:
-            await self._raw_fan_mode(auto=False)
-            self._manual_mode = True
+        await self._ensure_manual()
         pcts = [pct] * self.fan_count
         if self._should_send(pcts):
             await self._raw_set_all(pct)
@@ -382,9 +396,7 @@ class IpmiBackend:
             self._last_cmd_ts = time.time()
 
     async def _set_per_fan(self, pcts: list[int]) -> None:
-        if not self._manual_mode:
-            await self._raw_fan_mode(auto=False)
-            self._manual_mode = True
+        await self._ensure_manual()
         if self._should_send(pcts):
             for i, p in enumerate(pcts):
                 await self._raw_set_fan(i, p)

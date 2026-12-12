@@ -47,6 +47,16 @@ class LearnRequest(BaseModel):
     max_settle_s: float = Field(600, ge=30, le=1800)
 
 
+def _readable(e: ValidationError) -> str:
+    """'safety: require back_at < auto_at < emergency_at' instead of pydantic's dump."""
+    parts = []
+    for err in e.errors():
+        msg = str(err.get("msg", "")).removeprefix("Value error, ")
+        loc = ".".join(str(x) for x in err.get("loc", ()))
+        parts.append(f"{loc}: {msg}" if loc else msg)
+    return "; ".join(parts)
+
+
 def _check_keys(raw: str) -> list[str]:
     keys = [k.strip() for k in raw.split(",") if k.strip()]
     if not keys or len(keys) > MAX_KEYS or not all(_KEY_RE.match(k) for k in keys):
@@ -121,7 +131,9 @@ def attach_routes(api: APIRouter, get_engine: Callable[[], Engine]) -> None:
         eng = get_engine()
         try:
             cfg = await eng.update_settings(body.overrides)
-        except (ValidationError, ValueError) as e:
+        except ValidationError as e:
+            raise HTTPException(422, _readable(e)) from None
+        except ValueError as e:
             raise HTTPException(422, str(e)) from None
         return {"ok": True, "config": cfg.model_dump()}
 
