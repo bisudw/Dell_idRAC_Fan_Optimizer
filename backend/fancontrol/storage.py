@@ -98,6 +98,10 @@ class Storage:
         self._raw_keep_s = raw_keep_days * 86400
         self._stopped = False
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sqlite")
+        # Long analytic reads (history, scatter, model fitting) get their own thread, so
+        # event writes awaited from the control loop never queue behind them (WAL allows
+        # one writer alongside readers).
+        self._read_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sqlite-read")
         self._pending: list[tuple[float, str, float]] = []
         self._batch_lock = asyncio.Lock()
         self._bg_tasks: list[asyncio.Task[None]] = []
@@ -119,6 +123,7 @@ class Storage:
         await asyncio.gather(*self._bg_tasks, return_exceptions=True)
         await self.flush()
         self._executor.shutdown(wait=True)
+        self._read_executor.shutdown(wait=True)
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self._path, check_same_thread=False, timeout=10)
@@ -134,6 +139,11 @@ class Storage:
     async def _run(self, fn, *args):
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._executor, fn, *args)
+
+    async def _run_read(self, fn, *args):
+        """Read-only work that may take seconds (see _read_executor)."""
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._read_executor, fn, *args)
 
     async def enqueue_samples(self, rows: list[tuple[float, str, float]]) -> None:
         async with self._batch_lock:
@@ -254,11 +264,12 @@ class Storage:
         return await self._run(_upd)
 
     async def get_model(self, model_id: int | None = None) -> dict[str, Any] | None:
-        """A model row by id, or the active one when id is None."""
+        """A model row by id, or the active step-test ("thermal") one when id is None."""
         def _q():
             with self._connect() as conn:
                 if model_id is None:
-                    row = conn.execute("SELECT * FROM models WHERE active=1 ORDER BY id DESC LIMIT 1").fetchone()
+                    row = conn.execute("SELECT * FROM models WHERE active=1 AND kind='thermal' "
+                                       "ORDER BY id DESC LIMIT 1").fetchone()
                 else:
                     row = conn.execute("SELECT * FROM models WHERE id=?", (model_id,)).fetchone()
             if not row:
@@ -268,10 +279,65 @@ class Storage:
 
         return await self._run(_q)
 
-    async def list_models(self) -> list[dict[str, Any]]:
+    async def save_contrib_model(self, data: dict[str, Any], keep: int = 20) -> int:
+        """Store a refitted contribution model; keep only the newest `keep` of them.
+        Contribution models never touch the `active` flag of step-test models."""
+        def _ins() -> int:
+            with self._connect() as conn:
+                cur = conn.execute("INSERT INTO models(created_ts,kind,data_json,active) VALUES (?,?,?,0)",
+                                   (time.time(), "contrib", json.dumps(data)))
+                conn.execute("DELETE FROM models WHERE kind='contrib' AND id NOT IN "
+                             "(SELECT id FROM models WHERE kind='contrib' ORDER BY id DESC LIMIT ?)", (keep,))
+                conn.commit()
+                return int(cur.lastrowid)
+
+        return await self._run(_ins)
+
+    async def latest_model(self, kind: str) -> dict[str, Any] | None:
         def _q():
             with self._connect() as conn:
-                rows = conn.execute("SELECT id,created_ts,kind,active,data_json FROM models ORDER BY id DESC").fetchall()
+                row = conn.execute("SELECT * FROM models WHERE kind=? ORDER BY id DESC LIMIT 1", (kind,)).fetchone()
+            if not row:
+                return None
+            return {"id": row["id"], "created_ts": row["created_ts"], "kind": row["kind"],
+                    "data": json.loads(row["data_json"])}
+
+        return await self._run(_q)
+
+    async def aligned_rows(self, keys: list[str], from_ts: float, to_ts: float) -> dict[str, Any]:
+        """Raw samples pivoted to one row per sample time: {"ts": [...], key: [...]}.
+        Missing values are NaN. Includes rows not yet flushed."""
+        await self.flush()
+
+        def _q():
+            import numpy as np
+            # One indexed (key, ts) range scan per key, aligned on the union of sample
+            # times. Per key only ~60 k rows (7 days) are in Python at a time, not the
+            # ~1.6 M rows of all keys (~200 MB as tuples).
+            per_key: dict[str, np.ndarray] = {}
+            with self._connect() as conn:
+                conn.row_factory = None
+                for k in keys:
+                    rows = conn.execute("SELECT ts, value FROM samples WHERE key=? AND ts>=? AND ts<=? ORDER BY ts",
+                                        (k, from_ts, to_ts)).fetchall()
+                    per_key[k] = np.array(rows, dtype=float).reshape(-1, 2)
+            ts_all = np.unique(np.concatenate([a[:, 0] for a in per_key.values()])) if per_key else np.empty(0)
+            res: dict[str, Any] = {"ts": ts_all}
+            for k, a in per_key.items():
+                col = np.full(len(ts_all), np.nan)
+                if len(a):
+                    col[np.searchsorted(ts_all, a[:, 0])] = a[:, 1]
+                res[k] = col
+            return res
+
+        return await self._run_read(_q)
+
+    async def list_models(self) -> list[dict[str, Any]]:
+        """Step-test models (contribution models are refitted continuously, see latest_model)."""
+        def _q():
+            with self._connect() as conn:
+                rows = conn.execute("SELECT id,created_ts,kind,active,data_json FROM models "
+                                    "WHERE kind='thermal' ORDER BY id DESC").fetchall()
             out = []
             for r in rows:
                 d = json.loads(r["data_json"])
@@ -336,7 +402,7 @@ class Storage:
             return out
 
         await self.flush()
-        return await self._run(_q)
+        return await self._run_read(_q)
 
     def _pick_table(self, from_ts: float, to_ts: float, res: str) -> str:
         span = to_ts - from_ts
@@ -388,7 +454,7 @@ class Storage:
 
         if table == "samples":
             await self.flush()
-        series_map = await self._run(_q)
+        series_map = await self._run_read(_q)
         out: list[HistorySeries] = []
         for k in keys:
             pts = series_map.get(k, [])
@@ -417,7 +483,7 @@ class Storage:
                 return [list(map(float, r)) for r in conn.execute(sql, params).fetchall()]
 
         await self.flush()
-        rows = await self._run(_q)
+        rows = await self._run_read(_q)
         if len(rows) > max_points:
             step = len(rows) / max_points
             rows = [rows[int(i * step)] for i in range(max_points)]

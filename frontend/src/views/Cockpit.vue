@@ -8,6 +8,7 @@ import TimeSeries, { type Series } from '@/components/charts/TimeSeries.vue'
 import Card from '@/components/ui/Card.vue'
 import EmergencyButton from '@/components/ui/EmergencyButton.vue'
 import ModeSwitcher from '@/components/ui/ModeSwitcher.vue'
+import PrioritySelector from '@/components/ui/PrioritySelector.vue'
 import StatusLight from '@/components/ui/StatusLight.vue'
 import { useLive } from '@/stores/live'
 import { fmt, fmtDuration, MODE_LABEL, SERIES } from '@/utils/format'
@@ -16,7 +17,8 @@ import { DEFAULT_SAFETY } from '@/utils/thermal'
 const live = useLive()
 const t = computed(() => live.tick)
 const safety = computed(() => live.config?.safety ?? DEFAULT_SAFETY)
-const targetLoad = computed(() => live.config?.optimizer.target_load ?? 68)
+const targetLoad = computed(() => t.value?.optimized?.target_load ?? live.config?.optimizer.target_load ?? 68)
+const PLANT: Record<string, string> = { contrib: 'Contribution (stats)', thermal: 'Learn step test' }
 
 function cpuZones(target: number) {
   const s = safety.value
@@ -104,6 +106,7 @@ const refLines = computed(() => [{ y: safety.value.auto_at, label: `iDRAC ${safe
           </div>
 
           <ModeSwitcher />
+          <PrioritySelector v-if="live.mode === 'optimized'" compact class="w-full max-w-md" />
 
           <div class="grid w-full grid-cols-3 gap-2 text-center">
             <div class="rounded-lg border border-line bg-panel2 py-2">
@@ -155,8 +158,17 @@ const refLines = computed(() => [{ y: safety.value.auto_at, label: `iDRAC ${safe
           <dd class="num text-right" :class="(t.optimized.confidence ?? 0) < 0.5 ? 'text-warn' : 'text-ok'">{{ fmt((t.optimized.confidence ?? 0) * 100) }}%</dd>
           <dt class="text-muted">Prediction checks</dt><dd class="num text-right">{{ t.optimized.checks ?? 0 }}</dd>
           <dt class="text-muted">Prediction error</dt><dd class="num text-right">{{ t.optimized.pred_err?.map((e) => fmt(e, 2, '°')).join(' / ') ?? '—' }}</dd>
-          <dt class="text-muted">Model</dt><dd class="num text-right">#{{ t.optimized.model_id ?? '—' }}</dd>
+          <dt class="text-muted">Model</dt>
+          <dd class="num text-right">{{ t.optimized.plant ? PLANT[t.optimized.plant] : 'none → curve' }}
+            #{{ (t.optimized.plant === 'contrib' ? t.optimized.contrib_id : t.optimized.model_id) ?? '—' }}</dd>
+          <dt class="text-muted">Priority</dt>
+          <dd class="num text-right capitalize">{{ t.optimized.priority ?? '—' }} ({{ fmt(t.optimized.target_idle) }}° / {{ fmt(t.optimized.target_load) }}°)</dd>
+          <dt class="text-muted">Probing</dt>
+          <dd class="num text-right" :class="t.optimized.probe?.fan != null ? 'text-warn' : ''">
+            {{ t.optimized.probe?.fan != null ? `fan ${t.optimized.probe.fan + 1} · ${fmtDuration(t.optimized.probe.remaining_s)}` : t.optimized.probe?.state ?? '—' }}
+          </dd>
         </dl>
+        <RouterLink to="/fans" class="mt-2 inline-block text-xs text-info">Fan model →</RouterLink>
       </Card>
       <Card v-if="t.learn" title="Learning">
         <p class="text-sm">{{ t.learn.message }}</p>

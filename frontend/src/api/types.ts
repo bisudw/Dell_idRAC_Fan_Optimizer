@@ -29,6 +29,17 @@ export interface LearnStatus {
   partial_G: (number | null)[][]
 }
 
+export type Priority = 'quiet' | 'balanced' | 'performance' | 'custom'
+
+export interface ProbeStatus {
+  /** off | resting | probing | waiting for thermal headroom | resolved */
+  state: string
+  /** Fan index being probed (0-based), null when not probing. */
+  fan: number | null
+  remaining_s: number
+  counts: number[]
+}
+
 export interface OptimizerInfo {
   solver?: string
   confidence?: number
@@ -37,6 +48,56 @@ export interface OptimizerInfo {
   pred_err?: number[]
   checks?: number
   model_id?: number | null
+  /** Model governing the fans: contribution (statistical), thermal (Learn), or none (curve). */
+  plant?: 'contrib' | 'thermal' | null
+  contrib_id?: number | null
+  priority?: Priority
+  target_idle?: number
+  target_load?: number
+  exhaust_rise?: number | null
+  probe?: ProbeStatus
+}
+
+export interface SocketFit {
+  a: number
+  b: number
+  g: number[]
+  g_lo: number[]
+  g_hi: number[]
+  r2: number
+  resid_sd: number
+}
+
+export interface ContribModel {
+  sockets: number
+  fans: number
+  tau_s: number
+  fits: SocketFit[]
+  rpm_fit: number[][]
+  exhaust_rise_p50: number | null
+  n_rows: number
+  span_h: number
+  fitted_ts: number
+}
+
+export interface TradeoffPoint {
+  pct: number
+  temps: number[]
+  noise_db: number
+}
+
+export interface ContribPayload {
+  model: ContribModel | null
+  contrib_id: number | null
+  /** Why the model cannot govern yet (null = usable). */
+  usable_reason: string | null
+  plant: 'contrib' | 'thermal' | null
+  probe: ProbeStatus
+  probe_enabled: boolean
+  /** [socket][fan] share of that CPU's fan cooling. */
+  shares?: number[][]
+  ci_width?: number[]
+  tradeoff: TradeoffPoint[]
 }
 
 export interface ExperimentProgress {
@@ -111,7 +172,17 @@ export interface AppConfig {
   intervals: { fast_s: number; slow_s: number; control_s: number }
   safety: SafetyConfig
   curve: { points: string }
-  optimizer: { target_idle: number; target_load: number; margin: number }
+  optimizer: {
+    priority: Priority
+    target_idle: number
+    target_load: number
+    margin: number
+    probe: boolean
+    probe_amp_pct: number
+    probe_s: number
+    probe_rest_s: number
+    exhaust_rise_max: number
+  }
   manual: { timeout_min: number }
   storage: { path: string }
   alerts: { webhook_url: string }

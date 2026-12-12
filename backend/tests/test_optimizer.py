@@ -12,7 +12,7 @@ from fancontrol.model.acoustics import combined_noise_db
 from fancontrol.model.thermal import ThermalModel
 from fancontrol.modes.base import EngineContext
 from fancontrol.modes.curve import CurveMode
-from fancontrol.modes.optimized import OptimizedMode, load_target
+from fancontrol.modes.optimized import LinearPlant, OptimizedMode, load_target
 from fancontrol.safety import SafetyState, SlewLimiter
 
 
@@ -23,27 +23,41 @@ def true_model(hw: MockBackend, scale: float = 1.0) -> ThermalModel:
     )
 
 
-async def run(mode, hw: MockBackend, minutes: float, load: float, dt: float = 2.0,
-              start_pct: int | None = None, record_after_s: float | None = None):
-    """Closed loop; records the second half (default) or everything after record_after_s."""
+def no_probe_cfg() -> AppConfig:
+    """Governor tests check the curve envelope; probing deliberately leaves it."""
     cfg = AppConfig()
+    cfg.optimizer.probe = False
+    return cfg
+
+
+async def run(mode, hw: MockBackend, minutes: float, load: float | None, dt: float = 2.0,
+              start_pct: int | None = None, record_after_s: float | None = None,
+              cfg: AppConfig | None = None, on_tick=None):
+    """Closed loop; records the second half (default) or everything after record_after_s.
+    load=None keeps the simulator's own workload. on_tick(k, snap, decision) is a hook."""
+    cfg = cfg or no_probe_cfg()
     slew = SlewLimiter(cfg.safety, hw.fan_count)
     if start_pct is not None:  # e.g. Learn's sweep left the fans at this duty
         slew.current = [start_pct] * hw.fan_count
         await hw.apply_command(FanCommand(kind="global_pct", global_pct=start_pct))
         hw.advance(120.0)
-    for s in range(2):
-        hw.set_forced_load(s, load)
+    if load is not None:
+        for s in range(2):
+            hw.set_forced_load(s, load)
     temps, noise, pcts = [], [], []
     steps = int(minutes * 60 / dt)
     for k in range(steps):
         p = hw.snapshot_partial()
-        snap = SensorSnapshot(ts=p.ts, sockets=p.sockets or [], fans=p.fans or [], fans_ts=p.fans_ts)
+        snap = SensorSnapshot(ts=p.ts, sockets=p.sockets or [], fans=p.fans or [], fans_ts=p.fans_ts,
+                              inlet_temp=p.inlet_temp, exhaust_temp=p.exhaust_temp)
         ctx = EngineContext(snap=snap, safety=SafetyState(), config=cfg, active_mode_name=mode.name,
                             fan_count=6, now=hw.sim_time, commanded_pcts=slew.current)
         if k == 0:
             mode.on_enter(ctx)
-        cmd = slew.step(mode.decide(ctx).command)
+        decision = mode.decide(ctx)
+        if on_tick is not None:
+            on_tick(k, snap, decision)
+        cmd = slew.step(decision.command)
         await hw.apply_command(cmd)
         hw.advance(dt)
         first = steps // 2 if record_after_s is None else int(record_after_s / dt)
@@ -113,7 +127,7 @@ async def test_unreachable_target_goes_full_speed():
     G = opt.model.g()
     # Offset so high that c + G*100 is still above a 68 C target.
     c = np.array([68.0, 68.0]) - G @ np.full(6, 100.0) + 1.0
-    u, status = opt._solve(opt.model, G, c, np.array([68.0, 68.0]), 15)
+    u, status = opt._solve(LinearPlant(opt.model, None), c, np.array([68.0, 68.0]), 15)
     assert status.startswith("infeasible") and np.all(u == 100)
 
 
@@ -156,9 +170,8 @@ def test_solver_prefers_fans_near_hot_socket():
     """Only CPU1 needs cooling: fans 1-3 (which mostly cool CPU1) must carry the load."""
     hw = MockBackend(HardwareConfig(), seed=1)
     opt = OptimizedMode(); opt.set_model(true_model(hw))
-    G = opt.model.g()
     c = np.array([75.0, 50.0])  # CPU1 hot, CPU2 cool at zero duty
-    u, status = opt._solve(opt.model, G, c, np.array([65.0, 65.0]), 15)
+    u, status = opt._solve(LinearPlant(opt.model, None), c, np.array([65.0, 65.0]), 15)
     assert status == "ok"
     assert u[:3].mean() > u[3:].mean() + 10
 

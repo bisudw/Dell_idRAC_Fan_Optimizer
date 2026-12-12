@@ -84,12 +84,13 @@ class ExperimentRunner:
         if spec.total_minutes() > 24 * 60:
             raise ValueError("experiment longer than 24 h")
         if any(a.mode == "optimized" for a in spec.arms):
-            reason = self.engine.optimized.unavailable_reason(self.engine.hw.fan_count)
+            # Without a usable model Optimized only follows the curve: nothing to compare.
+            reason = self.engine.optimized.plant_reason(self.engine.hw.fan_count, self.engine.hw.socket_count)
             if reason:
                 raise ValueError(f"optimized unavailable: {reason}")
         self.spec = spec
         self._cancel_reason = None
-        self.results = {"status": "running", "arms": [], "target_c": self.engine.config.optimizer.target_load}
+        self.results = {"status": "running", "arms": [], "target_c": self.engine.config.optimizer.targets()[1]}
         self.exp_id = await self.engine.storage.create_experiment(spec.name, spec.model_dump())
         self.task = asyncio.create_task(self._run(), name="experiment")
         return self.exp_id

@@ -43,7 +43,7 @@ async def test_learn_completion_stores_model_and_optimizes(engine):
     assert engine.effective_mode == "optimized"
     row = await engine.storage.get_model()
     assert row is not None and row["active"]
-    assert engine.optimized.unavailable_reason(6) is None
+    assert engine.optimized.plant_reason(6, 2) is None
     assert all(v is None for v in engine.hw._forced_load.values())
 
 
@@ -57,7 +57,7 @@ async def test_learn_model_with_warnings_waits_in_curve(engine):
     await engine._tick()
     await _drain(engine)
     assert engine.effective_mode == "curve"
-    assert engine.optimized.unavailable_reason(6) is None  # stored and usable on request
+    assert engine.optimized.plant_reason(6, 2) is None  # stored and usable on request
 
 
 @pytest.mark.asyncio
@@ -89,7 +89,7 @@ async def test_active_model_loaded_on_restart(engine):
     model_id = await engine.storage.save_model("thermal", true_model(engine.hw).to_dict(), activate=True)
     engine.optimized.set_model(None)
     await engine._load_active_model()
-    assert engine.optimized.unavailable_reason(6) is None
+    assert engine.optimized.plant_reason(6, 2) is None
     assert engine.optimized.model_id == model_id
 
 

@@ -27,9 +27,21 @@ down_step = 3
 points = "45:18 55:22 65:26 70:36 74:48"
 
 [optimizer]
-target_idle = 55
-target_load = 68
-margin = 4
+# Noise vs cooling. CPU target at idle / under load:
+#   quiet 65/70 C, balanced 60/68 C, performance 52/65 C, custom = the two values below.
+# Can also be changed live on the Cockpit or Fans page.
+priority = "balanced"
+target_idle = 55          # used with priority = "custom"
+target_load = 68          # used with priority = "custom"
+margin = 4                # targets stay at least this far below safety.auto_at
+# Probing: one fan at a time +probe_amp_pct for probe_s, then probe_rest_s rest, so the
+# fan contribution model can tell fans apart. Only with >= 3 C headroom below target.
+probe = true
+probe_amp_pct = 20
+probe_s = 360
+probe_rest_s = 360
+# Exhaust minus inlet above this -> fans at least at curve duty (DIMMs, RAID, NICs).
+exhaust_rise_max = 20
 
 [manual]
 timeout_min = 60

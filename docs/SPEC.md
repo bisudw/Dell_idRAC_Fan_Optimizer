@@ -184,8 +184,8 @@ Priority order each tick (highest wins):
   (60)`; safety still active.
 - **Emergency Cool:** all fans 100 % until explicitly released (UI button / API).
 - **Learn:** profiling state machine (5.3). Aborts to Curve on any safety trip.
-- **Optimized:** model-based (5.4). Requires an active learned model; otherwise falls back
-  to Curve and says so in status.
+- **Optimized:** model-based (5.4, 5.4a). Always enterable: without a usable model it
+  follows the Curve (and probes fans) and says so in status.
 
 ### 5.3 Learn mode (system identification)
 Run under steady load (optionally user starts `stress-ng`; UI tells them; mock can force load).
@@ -218,6 +218,27 @@ Every control tick:
   model confidence. If confidence low → blend toward Curve output.
 - Respect slew limits and hysteresis (don't change a fan for < 1 % deltas).
 - Expose per-tick diagnostics: predicted temps, targets, solver status, noise estimate.
+
+(As built: a disturbance observer replaced the PI trim and RLS; see `modes/optimized.py`.)
+
+### 5.4a Fan contribution model and governor (Dec 2026)
+- **Model** (`model/contrib.py`), per socket:
+  `T − T_inlet = a + b·load + Σ g_i · 1000/rpm_i`, g_i ≥ 0, b ≥ 0. Regressors are low-pass
+  filtered with τ (grid 45–180 s, best fit). Bounded least squares (`lsq_linear`) on all raw
+  history; samples within 5 min after a gap > 60 s are not fitted. 90 % intervals from a
+  10-min block bootstrap (100 rounds). PWM→RPM per fan from rows with a steady command.
+- **Usable** when ≥ 120 rows, 15 % → 100 % predicted effect per CPU in [2, 30] °C and
+  residual SD ≤ 4 °C. Refit every 10 min (engine background task, worker thread); stored as
+  `models.kind = 'contrib'` (newest 20 kept), never as the active step-test model.
+- **Governor:** Optimized uses the contribution model when usable, else the Learn model, else
+  the Curve. Constraint `c + h(u) ≤ target` with analytic Jacobian. Priority presets
+  (`optimizer.priority`): quiet 65/70, balanced 60/68, performance 52/65, custom.
+- **Probing:** with every CPU ≥ 3 °C below target, one fan +`probe_amp_pct` (20) for `probe_s`
+  (360 s), then `probe_rest_s` (360 s) rest. Fan with widest interval first, never the same fan
+  twice in a row; stops near target (−1 °C) and when all intervals < 25 % of the smallest
+  per-CPU total.
+- **Exhaust guard:** exhaust − inlet > `exhaust_rise_max` (20 °C) → every fan ≥ curve duty.
+- API: `GET /api/contrib`, `POST /api/contrib/refit`. UI: Fans page.
 
 ### 5.5 Experiments (A/B comparison)
 - An experiment runs a list of arms (e.g. iDRAC Auto, Curve, Optimized), each for N minutes

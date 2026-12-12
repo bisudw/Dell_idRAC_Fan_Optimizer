@@ -14,7 +14,12 @@ const saving = ref(false)
 const error = ref('')
 
 type Section = 'safety' | 'optimizer' | 'manual' | 'intervals' | 'curve'
-interface Field { section: Section; key: string; label: string; unit: string; step?: number; help: string }
+interface Field {
+  section: Section; key: string; label: string; unit: string; step?: number; help: string
+  /** Input type; default number. */
+  kind?: 'number' | 'select' | 'bool'
+  options?: string[]
+}
 
 const FIELDS: Field[] = [
   { section: 'safety', key: 'auto_at', label: 'Hand to iDRAC at', unit: '°C', help: 'Any CPU at or above this: iDRAC auto takes over.' },
@@ -26,9 +31,16 @@ const FIELDS: Field[] = [
   { section: 'safety', key: 'stale_after_s', label: 'CPU data stale after', unit: 's', help: 'No fresh CPU temperature this long → iDRAC auto.' },
   { section: 'safety', key: 'fan_stale_after_s', label: 'Fan data stale after', unit: 's', help: 'No fresh fan RPM this long while in manual control → iDRAC auto.' },
   { section: 'safety', key: 'ipmi_retry_s', label: 'IPMI failure hold', unit: 's', help: 'After repeated IPMI errors stay in iDRAC auto this long.' },
-  { section: 'optimizer', key: 'target_idle', label: 'Target at idle', unit: '°C', help: 'Optimizer target temperature at 0 % load.' },
-  { section: 'optimizer', key: 'target_load', label: 'Target under load', unit: '°C', help: 'Optimizer target at 100 % load (≤ auto_at − margin).' },
+  { section: 'optimizer', key: 'priority', label: 'Priority', unit: '', kind: 'select', options: ['quiet', 'balanced', 'performance', 'custom'],
+    help: 'Quiet 65/70 °C, Balanced 60/68 °C, Performance 52/65 °C (idle/load). Custom uses the two targets below.' },
+  { section: 'optimizer', key: 'target_idle', label: 'Custom target at idle', unit: '°C', help: 'Target at ≤ 10 % load (priority "custom" only).' },
+  { section: 'optimizer', key: 'target_load', label: 'Custom target under load', unit: '°C', help: 'Target at ≥ 70 % load (≤ auto_at − margin; "custom" only).' },
   { section: 'optimizer', key: 'margin', label: 'Margin to iDRAC', unit: '°C', help: 'Keep targets this far below auto_at.' },
+  { section: 'optimizer', key: 'probe', label: 'Fan probing', unit: '', kind: 'bool', help: 'One fan at a time briefly faster, to learn its effect (needs thermal headroom).' },
+  { section: 'optimizer', key: 'probe_amp_pct', label: 'Probe step', unit: '%', help: 'Extra duty on the probed fan (5–40).' },
+  { section: 'optimizer', key: 'probe_s', label: 'Probe length', unit: 's', help: 'How long one probe lasts (60–1800).' },
+  { section: 'optimizer', key: 'probe_rest_s', label: 'Rest between probes', unit: 's', help: 'Pause after each probe (60–7200).' },
+  { section: 'optimizer', key: 'exhaust_rise_max', label: 'Exhaust rise limit', unit: '°C', help: 'Exhaust − inlet above this → fans at least at the curve (protects DIMMs, RAID, NICs).' },
   { section: 'manual', key: 'timeout_min', label: 'Manual timeout', unit: 'min', help: 'Manual mode reverts after this.' },
   { section: 'intervals', key: 'control_s', label: 'Control interval', unit: 's', step: 0.5, help: 'Seconds between fan decisions.' },
   { section: 'intervals', key: 'fast_s', label: 'CPU sample interval', unit: 's', step: 0.5, help: 'coretemp/psutil read interval.' },
@@ -48,8 +60,9 @@ async function load() {
 }
 onMounted(load)
 
-const get = (f: Field) => (form.value?.[f.section] as unknown as Record<string, number>)[f.key]
-const set = (f: Field, v: number) => ((form.value![f.section] as unknown as Record<string, number>)[f.key] = v)
+type Val = number | string | boolean
+const get = (f: Field) => (form.value?.[f.section] as unknown as Record<string, Val>)[f.key]
+const set = (f: Field, v: Val) => ((form.value![f.section] as unknown as Record<string, Val>)[f.key] = v)
 const baseVal = (f: Field) => (resp.value?.base[f.section] as unknown as Record<string, unknown>)?.[f.key]
 const isOverridden = (f: Field) => resp.value?.overrides?.[f.section]?.[f.key] !== undefined
 
@@ -112,7 +125,14 @@ async function resetAll() {
               <div class="text-[11px] text-muted">{{ f.help }} <span class="font-mono">(file: {{ baseVal(f) }})</span></div>
             </div>
             <div class="flex items-center gap-1">
-              <input class="input text-right" type="number" :step="f.step ?? 1" :value="get(f)" @input="set(f, Number(($event.target as HTMLInputElement).value))" />
+              <select v-if="f.kind === 'select'" class="input" :value="get(f)" @change="set(f, ($event.target as HTMLSelectElement).value)">
+                <option v-for="o in f.options" :key="o" :value="o">{{ o }}</option>
+              </select>
+              <label v-else-if="f.kind === 'bool'" class="flex items-center gap-2 text-sm">
+                <input type="checkbox" :checked="Boolean(get(f))" @change="set(f, ($event.target as HTMLInputElement).checked)" />
+                {{ get(f) ? 'on' : 'off' }}
+              </label>
+              <input v-else class="input text-right" type="number" :step="f.step ?? 1" :value="get(f)" @input="set(f, Number(($event.target as HTMLInputElement).value))" />
               <span class="w-10 text-xs text-muted">{{ f.unit }}</span>
             </div>
           </div>

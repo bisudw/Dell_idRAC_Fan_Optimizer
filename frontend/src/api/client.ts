@@ -1,6 +1,6 @@
 // Thin typed wrapper around the REST API. Errors surface the backend's `detail` text.
 import type {
-  AppConfig, EventRow, Experiment, ExperimentSpec, HistorySeries, LearnStatus, ModeName, ModelRow,
+  AppConfig, ContribPayload, EventRow, Experiment, ExperimentSpec, HistorySeries, LearnStatus, ModeName, ModelRow,
   ModelSummary, SettingsResponse, Status,
 } from './types'
 
@@ -58,6 +58,8 @@ export const api = {
   modelById: (id: number) => req<ModelRow>('GET', `/models/${id}`),
   models: () => req<{ models: ModelSummary[] }>('GET', '/models'),
   activateModel: (id: number) => req<{ ok: boolean }>('POST', `/models/${id}/activate`),
+  contrib: () => req<ContribPayload>('GET', '/contrib'),
+  contribRefit: () => req<ContribPayload>('POST', '/contrib/refit'),
   experiments: () => req<{ experiments: Experiment[]; running: unknown }>('GET', '/experiments'),
   experiment: (id: number) => req<Experiment>('GET', `/experiments/${id}`),
   startExperiment: (spec: ExperimentSpec) => req<{ ok: boolean; id: number }>('POST', '/experiments', spec),

@@ -35,9 +35,14 @@ async def test_shutdown_restores_auto(engine):
 
 
 @pytest.mark.asyncio
-async def test_unavailable_mode_falls_back_to_curve(engine):
-    assert await engine.set_mode("optimized") == "curve"
-    assert engine.status_dict()["note"]
+async def test_optimized_without_model_follows_curve_and_says_why(engine):
+    # Always enterable: it follows the curve (plus probing) while it collects data.
+    assert await engine.set_mode("optimized") == "optimized"
+    assert engine.optimized.plant_reason(6, 2) is not None
+    await engine._tick()
+    payload = engine._build_tick_payload(engine._build_context())
+    assert payload["mode"] == "optimized"
+    assert "following curve" in (payload.get("note") or "")
 
 
 @pytest.mark.asyncio

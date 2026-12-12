@@ -64,6 +64,17 @@ export const useLive = defineStore('live', () => {
     if (s) config.value = s.config
   }
 
+  /** Change some settings of one section, keeping every other dashboard override
+   * (PUT /settings replaces the whole override set). */
+  async function patchSettings(section: string, patch: Record<string, unknown>, okText?: string) {
+    const s = await attempt(() => api.settings())
+    if (!s) return undefined
+    const overrides = { ...s.overrides, [section]: { ...(s.overrides[section] ?? {}), ...patch } }
+    const r = await attempt(() => api.putSettings(overrides), okText)
+    if (r) config.value = r.config
+    return r
+  }
+
   /** Rebuild the last BUFFER seconds of ticks from stored samples so traces are not
    * empty after a page load. Only fields that are persisted can be restored. */
   async function seedHistory() {
@@ -164,6 +175,6 @@ export const useLive = defineStore('live', () => {
   return {
     connected, status, config, tick, history, events, toasts, dark,
     mode, safety, tripped, fanCount, socketCount,
-    start, refreshStatus, refreshConfig, setMode, setEmergency, toggleTheme, toast, attempt,
+    start, refreshStatus, refreshConfig, patchSettings, setMode, setEmergency, toggleTheme, toast, attempt,
   }
 })

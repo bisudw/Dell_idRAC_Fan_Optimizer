@@ -75,6 +75,13 @@ class MockBackend:
         self._rpm_gain = np.array([1.0 + self._rng.uniform(-0.05, 0.05) for _ in range(self.fan_count)])
         self._rpm_lag_tau = 2.0
 
+        # Opt-in airflow physics (as measured on the real R720): the fan term is
+        # K @ (1000/rpm - 1000/rpm_ref), strongly diminishing at high rpm. K is chosen
+        # so the slope at U_REF equals G, i.e. both physics agree around 30 %.
+        self.airflow_physics = False
+        rpm_ref = RPM_MIN + RPM_PER_PCT * U_REF
+        self._K = -self._G * rpm_ref ** 2 / (1000.0 * RPM_PER_PCT)
+
         self._load = np.full(self.socket_count, 15.0)
         self._forced_load: dict[int, float | None] = {s: None for s in range(self.socket_count)}
         self._manual_mode = False
@@ -93,6 +100,11 @@ class MockBackend:
     def influence_matrix(self) -> np.ndarray:
         """Ground truth, for tests only."""
         return self._G.copy()
+
+    @property
+    def airflow_matrix(self) -> np.ndarray:
+        """Ground truth K for airflow physics (degC * krpm), for tests only."""
+        return self._K.copy()
 
     @property
     def sim_time(self) -> float:
@@ -145,7 +157,8 @@ class MockBackend:
             ts=ts,
             sockets=None if self.faults.sensor_timeout else self._socket_readings(ts),
             inlet_temp=float(round(self._T_inlet)),  # R720 inlet sensor reports whole degrees
-            exhaust_temp=round(float(self._T.mean()) - 8.0, 1),
+            # Real R720: CPUs ~56 C, inlet ~22 C -> exhaust ~32 C (rise ~30 % of CPU-inlet).
+            exhaust_temp=round(self._T_inlet + 0.3 * (float(self._T.mean()) - self._T_inlet), 1),
             inlet_ts=ts,
             exhaust_ts=ts,
             fans=fans,
@@ -209,7 +222,12 @@ class MockBackend:
             self._rpm[i] += (target - self._rpm[i]) * (1 - math.exp(-dt / self._rpm_lag_tau))
         # Effective duty follows actual RPM, so a failed fan stops cooling.
         u_eff = (self._rpm / self._rpm_gain - RPM_MIN) / RPM_PER_PCT
-        t_ss = self._T_inlet + BASE_RISE + LOAD_GAIN * self._load + self._G @ (u_eff - U_REF)
+        if self.airflow_physics:
+            rpm_nom = np.maximum(RPM_MIN + RPM_PER_PCT * u_eff, 500.0)
+            fan = self._K @ (1000.0 / rpm_nom - 1000.0 / (RPM_MIN + RPM_PER_PCT * U_REF))
+        else:
+            fan = self._G @ (u_eff - U_REF)
+        t_ss = self._T_inlet + BASE_RISE + LOAD_GAIN * self._load + fan
         self._T += (t_ss - self._T) * (1 - np.exp(-dt / self._tau))
         self._T += np.array([self._rng.gauss(0, 0.01) for _ in range(self.socket_count)])
 

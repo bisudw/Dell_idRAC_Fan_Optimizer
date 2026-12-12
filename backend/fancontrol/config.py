@@ -100,16 +100,39 @@ class CurveConfig(BaseModel):
         return parse_curve(self.points)
 
 
+# Noise-vs-cooling priority -> (CPU target at idle, CPU target under load), degC.
+# Higher targets let the governor run fans slower. "custom" uses target_idle/target_load.
+PRIORITY_PRESETS: dict[str, tuple[float, float]] = {
+    "quiet": (65.0, 70.0),
+    "balanced": (60.0, 68.0),
+    "performance": (52.0, 65.0),
+}
+
+
 class OptimizerConfig(BaseModel):
+    priority: Literal["quiet", "balanced", "performance", "custom"] = "custom"
     target_idle: float = Field(55, ge=35, le=85)
     target_load: float = Field(68, ge=35, le=85)
     margin: float = Field(4, ge=1, le=15)
+    # Per-fan probing: one fan at a time briefly faster, so the statistics can tell
+    # fans apart that normally move together. Only runs with thermal headroom.
+    probe: bool = True
+    probe_amp_pct: int = Field(20, ge=5, le=40)
+    probe_s: float = Field(360, ge=60, le=1800)
+    probe_rest_s: float = Field(360, ge=60, le=7200)
+    # Airflow guard for parts without their own sensor here (DIMMs, RAID, NICs):
+    # exhaust minus inlet above this -> every fan at least the curve duty.
+    exhaust_rise_max: float = Field(20, ge=5, le=40)
 
     @model_validator(mode="after")
     def _ordered(self) -> OptimizerConfig:
         if self.target_idle > self.target_load:
             raise ValueError("target_idle must be <= target_load")
         return self
+
+    def targets(self) -> tuple[float, float]:
+        """Effective (idle, load) CPU targets for the selected priority."""
+        return PRIORITY_PRESETS.get(self.priority, (self.target_idle, self.target_load))
 
 
 class ManualConfig(BaseModel):
@@ -149,6 +172,9 @@ class AppConfig(BaseModel):
         s = self.safety
         if self.optimizer.target_load + self.optimizer.margin > s.auto_at:
             raise ValueError("optimizer.target_load + margin must be <= safety.auto_at")
+        if self.optimizer.targets()[1] + self.optimizer.margin > s.auto_at:
+            raise ValueError(f"optimizer.priority '{self.optimizer.priority}' target + margin "
+                             f"must be <= safety.auto_at; lower margin or pick another priority")
         if s.stale_after_s < 2 * self.intervals.fast_s:
             raise ValueError("safety.stale_after_s must be >= 2 * intervals.fast_s")
         if s.fan_stale_after_s < 3 * self.intervals.slow_s:

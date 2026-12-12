@@ -28,6 +28,7 @@ from fancontrol.config import AppConfig, RuntimeOverrides
 from fancontrol.experiments import ExperimentRunner
 from fancontrol.hardware.base import FanCommand, FanReading, HardwareBackend, SensorSnapshot
 from fancontrol.model.acoustics import combined_noise_db
+from fancontrol.model.contrib import ContribModel, contrib_keys, fit_contrib
 from fancontrol.model.thermal import ThermalModel
 from fancontrol.modes.base import ControlMode, EngineContext, ModeDecision, ModeName
 from fancontrol.modes.curve import CurveMode
@@ -43,6 +44,10 @@ logger = logging.getLogger(__name__)
 
 # Consecutive failed control ticks before forcing iDRAC auto.
 MAX_TICK_FAILURES = 2
+# Fan contribution model: first fit shortly after start, then refit on fresh history.
+# One fit of 7 days of 10 s samples takes a few CPU-seconds in a worker thread.
+CONTRIB_FIRST_FIT_S = 60.0
+CONTRIB_REFIT_S = 600.0
 
 
 @dataclass
@@ -101,6 +106,9 @@ class Engine:
         self._started = False
         self._control_task: asyncio.Task[None] | None = None
         self._broadcast_task: asyncio.Task[None] | None = None
+        self._contrib_task: asyncio.Task[None] | None = None
+        self._contrib_lock = asyncio.Lock()
+        self._contrib_cache: dict[str, Any] | None = None  # aligned history between refits
         self._stop = asyncio.Event()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         atexit.register(self._atexit_restore_auto)
@@ -131,6 +139,7 @@ class Engine:
         self._started = True
         self._control_task = asyncio.create_task(self._control_loop(), name="engine-control")
         self._broadcast_task = asyncio.create_task(self._broadcast_loop(), name="engine-broadcast")
+        self._contrib_task = asyncio.create_task(self._contrib_loop(), name="engine-contrib")
 
     async def stop(self) -> None:
         self._stop.set()
@@ -139,7 +148,7 @@ class Engine:
             # Let it record "cancelled" while storage is still open, but never hold up
             # the iDRAC-auto restore below for long.
             await asyncio.wait({self.experiments.task}, timeout=5)
-        tasks = [t for t in (self._control_task, self._broadcast_task) if t]
+        tasks = [t for t in (self._control_task, self._broadcast_task, self._contrib_task) if t]
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -211,17 +220,106 @@ class Engine:
     # ---------------------------------------------------------------- models
     async def _load_active_model(self) -> None:
         row = await self.storage.get_model()
-        if row is None:
-            return
-        try:
-            self.optimized.set_model(ThermalModel.from_dict(row["data"]), row["id"])
-            logger.info("loaded thermal model #%s", row["id"])
-        except Exception:
-            logger.exception("stored model #%s is unreadable; Optimized unavailable", row["id"])
+        if row is not None:
+            try:
+                self.optimized.set_model(ThermalModel.from_dict(row["data"]), row["id"])
+                logger.info("loaded thermal model #%s", row["id"])
+            except Exception:
+                logger.exception("stored model #%s is unreadable; ignored", row["id"])
+        row = await self.storage.latest_model("contrib")
+        if row is not None:
+            try:
+                self.optimized.set_contrib(ContribModel.from_dict(row["data"]), row["id"])
+                logger.info("loaded contribution model #%s", row["id"])
+            except Exception:
+                logger.exception("stored contribution model #%s is unreadable; refit pending", row["id"])
+
+    async def _contrib_loop(self) -> None:
+        """Refit the fan contribution model from stored history, off the event loop."""
+        await asyncio.sleep(CONTRIB_FIRST_FIT_S)
+        while not self._stop.is_set():
+            try:
+                await self.refit_contrib()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("contribution model refit failed")
+            await asyncio.sleep(CONTRIB_REFIT_S)
+
+    async def refit_contrib(self) -> ContribModel | None:
+        """Fit on all raw history (up to storage.raw_keep_days); store and use the result."""
+        async with self._contrib_lock:
+            fans, sockets = self.hw.fan_count, self.hw.socket_count
+            rows = await self._contrib_history(contrib_keys(fans, sockets))
+            model = await asyncio.to_thread(fit_contrib, rows, fans, sockets)
+            if model is None:
+                return None
+            was_usable = self.optimized.contrib is not None and self.optimized.contrib.usable_reason() is None
+            model_id = await self.storage.save_contrib_model(model.to_dict())
+            self.optimized.set_contrib(model, model_id)
+            if not was_usable and model.usable_reason() is None:
+                msg = f"Fan contribution model #{model_id} is usable ({model.span_h:.1f} h of data)"
+                await self.storage.insert_event("info", "model", msg, {"model_id": model_id})
+                self._push_event("model", msg, {"model_id": model_id})
+            return model
+
+    async def _contrib_history(self, keys: list[str]) -> dict[str, Any]:
+        """Aligned raw history for the fit, cached between refits: the first call reads
+        everything (seconds, once), later calls only the samples since the last one."""
+        import numpy as np
+
+        now = time.time()
+        oldest = now - self.config.storage.raw_keep_days * 86400
+        cache = self._contrib_cache
+        if cache is not None and (cache["keys"] != keys or now < cache["last_ts"] - 3600):
+            cache = None  # fan/socket count changed, or the clock jumped back
+        if cache is None:
+            rows = await self.storage.aligned_rows(keys, oldest, now)
+        else:
+            new = await self.storage.aligned_rows(keys, cache["last_ts"] + 1e-3, now)
+            rows = {k: np.concatenate([cache["rows"][k], new[k]]) for k in ["ts", *keys]}
+        keep = rows["ts"] >= oldest
+        rows = {k: v[keep] for k, v in rows.items()}
+        last = float(rows["ts"][-1]) if len(rows["ts"]) else oldest
+        self._contrib_cache = {"keys": list(keys), "last_ts": last, "rows": rows}
+        return rows
+
+    def contrib_payload(self) -> dict[str, Any]:
+        """Contribution model for the dashboard, plus a noise/temperature trade-off:
+        predicted steady CPU temperature (at today's load and inlet) and noise for
+        every fan at the same duty, from min_pct to 100 %."""
+        opt = self.optimized
+        m = opt.contrib
+        out: dict[str, Any] = {
+            "model": None, "contrib_id": opt.contrib_id, "usable_reason": None,
+            "plant": opt.last_info.get("plant"), "probe": opt.probe_payload(time.time()),
+            "probe_enabled": self.config.optimizer.probe, "tradeoff": [],
+        }
+        if m is None:
+            out["usable_reason"] = "no fit yet (needs about 25 minutes of history)"
+            return out
+        out["model"] = m.to_dict()
+        out["usable_reason"] = m.usable_reason()
+        out["shares"] = [[round(float(x), 3) for x in row] for row in m.shares()]
+        out["ci_width"] = [round(float(x), 2) for x in m.ci_width()]
+        temps = [s.temp_c for s in self.collector.state.latest.sockets[: m.sockets]]
+        u_now = self.slew.current
+        if u_now and len(u_now) == m.fans and all(t is not None for t in temps):
+            import numpy as np
+
+            T = np.array(temps, dtype=float)
+            h_now = m.fan_term(np.array(u_now, dtype=float))
+            for pct in list(range(self.config.safety.min_pct, 100, 5)) + [100]:
+                u = np.full(m.fans, float(pct))
+                pred = T + m.fan_term(u) - h_now
+                noise = combined_noise_db([FanReading(rpm=int(m.rpm(i, pct))) for i in range(m.fans)])
+                out["tradeoff"].append({"pct": pct, "temps": [round(float(x), 1) for x in pred],
+                                        "noise_db": round(noise, 1)})
+        return out
 
     async def activate_model(self, model_id: int) -> None:
         row = await self.storage.get_model(model_id)
-        if row is None:
+        if row is None or row["kind"] != "thermal":
             raise ValueError("no such model")
         model = ThermalModel.from_dict(row["data"])
         if model.fans != self.hw.fan_count:

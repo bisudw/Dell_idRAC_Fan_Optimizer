@@ -197,6 +197,18 @@ def attach_routes(api: APIRouter, get_engine: Callable[[], Engine]) -> None:
             raise HTTPException(404, "no such model")
         return row
 
+    @api.get("/contrib")
+    async def contrib() -> dict:
+        """Fan contribution model, probing status and noise/temperature trade-off."""
+        return get_engine().contrib_payload()
+
+    @api.post("/contrib/refit")
+    async def contrib_refit() -> dict:
+        model = await get_engine().refit_contrib()
+        if model is None:
+            raise HTTPException(409, "not enough history yet (needs about 25 minutes)")
+        return get_engine().contrib_payload()
+
     @api.post("/models/{model_id}/activate")
     async def activate(model_id: int) -> dict:
         try:
