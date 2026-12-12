@@ -249,3 +249,46 @@ async def test_alerts_on_safety_transition(engine):
     await engine._tick()
     await asyncio.sleep(0.05)
     assert "safety" in sent
+
+@pytest.mark.asyncio
+async def test_history_logged_every_persist_s_not_every_tick(temp_db):
+    """Control ticks every 2 s, but history is stored only every storage.persist_s."""
+    import dataclasses
+
+    from fancontrol.config import AppConfig, StorageConfig
+    from fancontrol.engine import Engine
+    from fancontrol.storage import Storage
+
+    cfg = AppConfig(storage=StorageConfig(path=temp_db, persist_s=10))
+    hw = MockBackend(cfg.hardware)
+    eng = Engine(cfg, hw, Storage(temp_db), Collector(hw, cfg.intervals))
+    stored: list[float] = []
+
+    async def capture(rows):
+        stored.append(rows[0][0])
+
+    eng.storage.enqueue_samples = capture  # type: ignore[method-assign]
+    base = eng._build_context()
+    for k in range(30):  # 60 s of 2 s ticks
+        await eng._persist_samples(dataclasses.replace(base, now=1000.0 + 2 * k))
+    assert stored == [1000.0, 1010.0, 1020.0, 1030.0, 1040.0, 1050.0]
+    # A backwards clock jump must not stop logging until the clock catches up.
+    await eng._persist_samples(dataclasses.replace(base, now=500.0))
+    assert stored[-1] == 500.0
+
+
+@pytest.mark.asyncio
+async def test_queries_include_rows_not_yet_flushed(temp_db):
+    """With a 30 s batch commit, history/scatter must still return the newest rows."""
+    from fancontrol.storage import Storage
+
+    st = Storage(temp_db, flush_s=300)
+    await st.start()
+    try:
+        now = time.time()
+        await st.enqueue_samples([(now, "cpu0_temp", 50.0), (now, "fan0_rpm", 3000.0)])
+        hist = await st.query_history(["cpu0_temp"], now - 60, now + 1, res="raw")
+        assert [p.value for p in hist[0].points] == [50.0]
+        assert await st.query_scatter(["cpu0_temp", "fan0_rpm"], now - 60, now + 1) == [[50.0, 3000.0]]
+    finally:
+        await st.stop()

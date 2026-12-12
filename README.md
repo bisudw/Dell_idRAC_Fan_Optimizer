@@ -145,6 +145,21 @@ ipmitool raw 0x30 0x30 0x01 0x01         # emergency: give fans back to iDRAC by
 
 In the simulator it runs **2–5 dB quieter than the curve** at the same or lower temperatures.
 
+## System load
+
+Measured: ~0.3 % of one CPU core and ~60 MB RAM.
+
+| Activity | Default rate |
+|---|---|
+| CPU temps (coretemp sysfs, no process) | 1 s |
+| ipmitool fan / temp / power reads (3 short processes) | 5 s (`intervals.slow_s`) |
+| Safety check + fan decision | 2 s |
+| History stored (24 values) | 10 s (`storage.persist_s`) |
+| Disk commit (one batch) | 30 s (`storage.flush_s`) |
+
+Database: ~17 MB/day, levels off at ~0.4 GB (raw 7 days, 1-min averages 90 days,
+1-h averages 2 years). Safety events are written immediately, not batched.
+
 ## Configuration
 
 See [`backend/config.example.toml`](backend/config.example.toml). Most values can

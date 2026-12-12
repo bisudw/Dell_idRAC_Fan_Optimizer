@@ -10,9 +10,9 @@ socket_count = 2
 sim_speed = 1.0
 
 [intervals]
-fast_s = 1.0
-slow_s = 3.0
-control_s = 2.0
+fast_s = 1.0      # CPU temps from coretemp (sysfs, cheap)
+slow_s = 5.0      # ipmitool fan/temp/power reads (3 processes per cycle)
+control_s = 2.0   # safety check + fan decision
 
 [safety]
 auto_at = 75
@@ -37,6 +37,9 @@ timeout_min = 60
 [storage]
 # Local dev (Windows-friendly). Production typically uses /var/lib/fancontrol/fancontrol.db
 path = "./fancontrol.db"
+persist_s = 10       # store history every 10 s (~17 MB/day)
+flush_s = 30         # one batched disk commit every 30 s
+raw_keep_days = 7    # raw history; 1-min averages 90 days, 1-h averages 2 years
 
 [alerts]
 webhook_url = ""

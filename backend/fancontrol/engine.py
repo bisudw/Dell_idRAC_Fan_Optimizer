@@ -73,6 +73,7 @@ class Engine:
         self.slew = SlewLimiter(config.safety, hw.fan_count)
         self.alerts = AlertDispatcher(config.alerts.webhook_url)
         self.broadcast = TickBroadcast()
+        self._last_persist: float | None = None  # wall time of the last stored sample set
 
         self._modes: dict[ModeName, ControlMode] = {
             "idrac_auto": IdracAutoMode(),
@@ -535,7 +536,13 @@ class Engine:
 
     # ----------------------------------------------------------- persistence
     async def _persist_samples(self, ctx: EngineContext) -> None:
-        # One timestamp per tick for every key, so scatter queries can join on ts.
+        # History is logged every storage.persist_s, not every control tick, to keep
+        # disk load low. Safety events are stored separately as they happen.
+        last = self._last_persist
+        if last is not None and 0 <= ctx.now - last < self.config.storage.persist_s:
+            return  # (a backwards clock jump makes the difference negative: log, re-anchor)
+        self._last_persist = ctx.now
+        # One timestamp per sample set for every key, so scatter queries can join on ts.
         ts = round(ctx.now, 3)
         rows: list[tuple[float, str, float]] = []
         for s in ctx.snap.sockets:

@@ -31,8 +31,10 @@ class HardwareConfig(BaseModel):
 
 
 class IntervalsConfig(BaseModel):
-    fast_s: float = Field(1.0, ge=0.5, le=10)
-    slow_s: float = Field(3.0, ge=1, le=30)
+    fast_s: float = Field(1.0, ge=0.5, le=10)  # coretemp sysfs read (no process spawn)
+    # ipmitool fan/temperature/power reads (3 short processes per cycle). Fan failure
+    # detection is bounded by safety.fan_stale_after_s, which must be >= 3 * slow_s.
+    slow_s: float = Field(5.0, ge=1, le=30)
     control_s: float = Field(2.0, ge=1, le=10)
 
 
@@ -116,6 +118,10 @@ class ManualConfig(BaseModel):
 
 class StorageConfig(BaseModel):
     path: str = "./fancontrol.db"
+    # History logging only; control and safety still run every intervals.control_s.
+    persist_s: float = Field(10, ge=2, le=300)  # store one sample set every N seconds
+    flush_s: float = Field(30, ge=1, le=300)  # batch-commit to disk every N seconds
+    raw_keep_days: float = Field(7, ge=1, le=90)  # raw samples; 1-min/1-h rollups keep longer
 
 
 class AlertsConfig(BaseModel):

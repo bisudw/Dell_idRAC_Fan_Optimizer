@@ -89,8 +89,13 @@ class HistorySeries:
 class Storage:
     """Async façade over sqlite3 using a thread pool."""
 
-    def __init__(self, path: str) -> None:
+    # Pending rows above this are flushed early (memory guard; ~3 min at default rates).
+    MAX_PENDING = 5000
+
+    def __init__(self, path: str, *, flush_s: float = 1.0, raw_keep_days: float = 7.0) -> None:
         self._path = path
+        self._flush_s = flush_s
+        self._raw_keep_s = raw_keep_days * 86400
         self._stopped = False
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sqlite")
         self._pending: list[tuple[float, str, float]] = []
@@ -133,7 +138,7 @@ class Storage:
     async def enqueue_samples(self, rows: list[tuple[float, str, float]]) -> None:
         async with self._batch_lock:
             self._pending.extend(rows)
-        if len(self._pending) >= 50:
+        if len(self._pending) >= self.MAX_PENDING:
             await self.flush()
 
     async def flush(self) -> None:
@@ -151,8 +156,10 @@ class Storage:
         await self._run(_insert)
 
     async def _flush_loop(self) -> None:
+        # One commit per flush_s instead of per tick: far fewer disk writes. Readers
+        # of raw samples call flush() first, so queries always include pending rows.
         while True:
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(self._flush_s)
             try:
                 await self.flush()
             except Exception:
@@ -379,6 +386,8 @@ class Storage:
                                 series[key].append(HistoryPoint(ts=ts, value=val))
             return series
 
+        if table == "samples":
+            await self.flush()
         series_map = await self._run(_q)
         out: list[HistorySeries] = []
         for k in keys:
@@ -407,6 +416,7 @@ class Storage:
             with self._connect() as conn:
                 return [list(map(float, r)) for r in conn.execute(sql, params).fetchall()]
 
+        await self.flush()
         rows = await self._run(_q)
         if len(rows) > max_points:
             step = len(rows) / max_points
@@ -481,7 +491,7 @@ class Storage:
 
         def _do():
             with self._connect() as conn:
-                conn.execute("DELETE FROM samples WHERE ts < ?", (now - 7 * 86400,))
+                conn.execute("DELETE FROM samples WHERE ts < ?", (now - self._raw_keep_s,))
                 conn.execute("DELETE FROM samples_1m WHERE ts < ?", (now - 90 * 86400,))
                 conn.execute("DELETE FROM samples_1h WHERE ts < ?", (now - 730 * 86400,))
                 conn.commit()

@@ -31,7 +31,8 @@ def create_backend(config: AppConfig) -> tuple[Engine, Storage, Collector, MockB
         hw = MockBackend(config.hardware)
     else:
         hw = IpmiBackend(config.hardware)
-    storage = Storage(config.storage.path)
+    storage = Storage(config.storage.path, flush_s=config.storage.flush_s,
+                      raw_keep_days=config.storage.raw_keep_days)
     collector = Collector(hw, config.intervals)
     engine = Engine(config, hw, storage, collector)
     return engine, storage, collector, hw
