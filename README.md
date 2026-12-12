@@ -124,13 +124,18 @@ ipmitool raw 0x30 0x30 0x01 0x01         # emergency: give fans back to iDRAC by
 
 ## First run: learning the server
 
-1. Let the server idle or run a steady load. Learn needs stable conditions.
+1. Run a **steady CPU load of about 50–70 %** (e.g. `stress-ng --cpu 0 --cpu-load 60`).
+   At idle the fans move the CPU temperature by less than the 1 °C sensor step, and
+   the model is flagged unusable. Keep the step size at 20 % or more.
 2. Open **Learn** and start with the defaults (base 30 %, step 30 %, settle 240–600 s).
    It takes about 1.5 h on the real machine. All safety rules stay active; a safety
    override aborts the run. Learn measures the CPU rise **above inlet** (low-passed),
    so room/AC temperature swings do not show up as fake fan effects.
-3. When the model is clean (no warnings), the controller switches to **Optimized**
-   automatically. If there are warnings, it stays on Curve and you decide.
+3. A quality gate checks the result: load too low, step too small, strongest fan
+   moving a CPU by < 1.5 °C, a fan that seems to *heat* a CPU (noise), or reference
+   drift > 1 °C around a step. Each failure is a warning. When the model is clean,
+   the controller switches to **Optimized** automatically; with warnings it stays on
+   Curve and you decide. Learn ends its RPM sweep at low duty, so it finishes quiet.
 4. Use **Compare** to run Curve vs Optimized A/B (e.g. 2 × 20 min, repeats 2) and
    check noise, temperatures and power side by side.
 
@@ -143,8 +148,10 @@ ipmitool raw 0x30 0x30 0x01 0x01         # emergency: give fans back to iDRAC by
   capped at `auto_at − margin`.
 - **Solve:** minimise Σ(rpm/1000)^5, a loudness proxy that heavily penalises one fast
   fan, subject to `c + G·u ≤ target` and `min_pct ≤ u ≤ 100`.
-- **Validate:** each prediction is checked about 120 s later. Confidence drops if
-  predictions miss, and then the curve becomes the floor.
+- **Validate:** each prediction is checked about 120 s later. If predictions miss,
+  Optimized follows the curve exactly.
+- **Curve envelope:** with every CPU more than 2 °C below target, Optimized is never
+  louder than the curve; it may only be louder when a CPU actually needs cooling.
 - **Robust to model error:** the observer offset works like integral action. Tests
   run with fan gains 3× too strong and 3× too weak still hold the target; a bad model
   costs noise, not cooling. The safety layer (auto/emergency) is independent of it.

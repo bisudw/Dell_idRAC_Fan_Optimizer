@@ -23,9 +23,15 @@ def true_model(hw: MockBackend, scale: float = 1.0) -> ThermalModel:
     )
 
 
-async def run(mode, hw: MockBackend, minutes: float, load: float, dt: float = 2.0):
+async def run(mode, hw: MockBackend, minutes: float, load: float, dt: float = 2.0,
+              start_pct: int | None = None, record_after_s: float | None = None):
+    """Closed loop; records the second half (default) or everything after record_after_s."""
     cfg = AppConfig()
     slew = SlewLimiter(cfg.safety, hw.fan_count)
+    if start_pct is not None:  # e.g. Learn's sweep left the fans at this duty
+        slew.current = [start_pct] * hw.fan_count
+        await hw.apply_command(FanCommand(kind="global_pct", global_pct=start_pct))
+        hw.advance(120.0)
     for s in range(2):
         hw.set_forced_load(s, load)
     temps, noise, pcts = [], [], []
@@ -40,7 +46,8 @@ async def run(mode, hw: MockBackend, minutes: float, load: float, dt: float = 2.
         cmd = slew.step(mode.decide(ctx).command)
         await hw.apply_command(cmd)
         hw.advance(dt)
-        if k > steps // 2:  # second half: steady behaviour
+        first = steps // 2 if record_after_s is None else int(record_after_s / dt)
+        if k > first:  # default: second half = steady behaviour
             temps.append(max(s.temp_c for s in snap.sockets))
             noise.append(combined_noise_db(snap.fans))
             pcts.append(slew.current)
@@ -154,3 +161,64 @@ def test_solver_prefers_fans_near_hot_socket():
     u, status = opt._solve(opt.model, G, c, np.array([65.0, 65.0]), 15)
     assert status == "ok"
     assert u[:3].mean() > u[3:].mean() + 10
+
+
+@pytest.mark.asyncio
+async def test_real_r720_incident_idle_learn_is_flagged_and_optimized_stays_quiet():
+    """Reproduces the first real run (Dec 2026): Learn with base 20 % / step 10 % on an
+    idle R720, where fans move the CPUs only ~0.2 degC per 10 % step. The model was
+    noise but had no warning, Optimized was activated from 100 % fans, and it held
+    ~70 % for minutes with the CPUs 5-10 degC below target.
+    Now: the model must carry warnings (so it is never auto-activated) and, even if a
+    user activates it, Optimized must not stay louder than the curve while cool."""
+    from fancontrol.modes.curve import target_for_temp
+    from fancontrol.modes.learn import LearnParams
+    from test_learn import run_learn
+
+    cfg = AppConfig()
+    hw = MockBackend(HardwareConfig(), seed=5); hw.manual_clock = True
+    hw._G = hw._G * 0.25  # R720 at idle: fans barely matter
+    for s in range(2):
+        hw.set_forced_load(s, 10)
+    learn = await run_learn(hw, LearnParams(base_pct=20, step_pct=10, sweep_hold_s=10))
+    model = learn.analyze()
+    warnings = model.quality["warnings"]
+    assert any("load was only" in w for w in warnings), warnings
+    assert any("Step size 10%" in w for w in warnings), warnings
+    assert any("strongest fan changed it by only" in w for w in warnings), warnings
+
+    # The user may still choose Optimized by hand: start at 100 % like after Learn.
+    opt = OptimizedMode(); opt.set_model(model)
+    temps, _, pcts = await run(opt, hw, 20, 10, start_pct=100)
+    curve = np.array([target_for_temp(int(t), cfg.curve.parsed_points()) for t in temps])
+    target = load_target(10, cfg.optimizer.target_idle, cfg.optimizer.target_load)
+    assert temps.max() < target, "test premise: CPUs stay below target"
+    # Second half of the run: never louder than the curve (down-slew from 100 % is done).
+    assert np.all(pcts.max(axis=1) <= curve + 1), f"max duty {pcts.max()} vs curve {curve.max()}"
+
+
+# Model #1 as learned on the real R720 (base 20 %, step 10 %, ~10 % load): noise plus
+# one spurious -0.40 (a load change during the fan-5 step).
+R720_MODEL_1_G = [
+    [0.0, -0.0803, -0.0491, -0.0789, -0.0675, -0.0275],
+    [0.0, 0.0, 0.0, 0.0, -0.3957, 0.0],
+]
+
+
+@pytest.mark.asyncio
+async def test_real_r720_model_1_does_not_run_louder_than_curve_when_cool():
+    """With the real bad model, Optimized held ~70 % for 7 min with the CPUs at
+    44-50 degC (target 55). It must come down to the curve's duty instead."""
+    from fancontrol.modes.curve import target_for_temp
+
+    cfg = AppConfig()
+    hw = MockBackend(HardwareConfig(), seed=5); hw.manual_clock = True
+    hw._G = hw._G * 0.25
+    model = ThermalModel(sockets=2, fans=6, G=R720_MODEL_1_G, tau_s=[10.0, 64.4], base_pct=20,
+                         rpm_fit=[[900.0, 205.0, -0.4]] * 6, fan_map=list(range(6)))
+    opt = OptimizedMode(); opt.set_model(model)
+    # Check everything after the down-slew from 100 % (3 % per 2 s tick, ~60 s).
+    temps, _, pcts = await run(opt, hw, 20, 10, start_pct=100, record_after_s=70)
+    curve = np.array([target_for_temp(int(t), cfg.curve.parsed_points()) for t in temps])
+    assert temps.max() < cfg.safety.auto_at
+    assert np.all(pcts.max(axis=1) <= curve + 1), f"max duty {pcts.max()} vs curve {curve.max()}"

@@ -56,6 +56,15 @@ const valid = computed(() => {
     && p.min_settle_s >= 30 && p.min_settle_s <= p.max_settle_s && p.max_settle_s <= 1800
 })
 
+/** Mean CPU load over the last ~2 min of live ticks (same 25 % limit as the backend quality gate). */
+const recentLoad = computed(() => {
+  const h = live.history.slice(-60)
+  const v = h.flatMap((k) => k.cpu.map((c) => c.load)).filter((x) => Number.isFinite(x))
+  return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null
+})
+const lowLoad = computed(() => recentLoad.value !== null && recentLoad.value < 25)
+const smallStep = computed(() => params.value.step_pct < 20)
+
 async function start() {
   if (!confirm(`Learning takes about ${fmtDuration(estimate.value)}. Fans will step between ${params.value.base_pct}% and ${params.value.base_pct + params.value.step_pct}%.\n\nKeep CPU load steady during the run. Safety rules stay active. Start?`)) return
   await live.attempt(() => api.learnStart(params.value), 'Learning started')
@@ -99,6 +108,12 @@ const dutyTrace = computed<Series[]>(() => Array.from({ length: live.fanCount },
             and measures how much and how fast each CPU cools. A final sweep maps duty to RPM. The result is a model of
             <b class="text-fg">which fan cools which socket</b>; the Optimized mode uses it to find the quietest fan mix that meets the target.
           </p>
+          <div class="mt-3 rounded-lg border border-line bg-panel2 px-3 py-2 text-xs leading-relaxed text-muted">
+            <b class="text-fg">For a usable model, run Learn under a steady CPU load of about 50–70 %</b>, e.g.
+            <code class="num text-fg">stress-ng --cpu 0 --cpu-load 60</code> (stop it afterwards). At idle the fans change CPU temperature
+            by less than the 1 °C sensor step, and the result is flagged as unusable. Keep the step at 20 % or more.
+            Models with warnings are never switched to Optimized automatically.
+          </div>
           <div class="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
             <label class="text-xs text-muted">Base duty %<input v-model.number="params.base_pct" type="number" min="20" max="60" class="input mt-1" /></label>
             <label class="text-xs text-muted">Step size %<input v-model.number="params.step_pct" type="number" min="10" max="50" class="input mt-1" /></label>
@@ -106,6 +121,10 @@ const dutyTrace = computed<Series[]>(() => Array.from({ length: live.fanCount },
             <label class="text-xs text-muted">Max settle s<input v-model.number="params.max_settle_s" type="number" min="30" max="1800" class="input mt-1" /></label>
           </div>
           <p class="mt-2 text-xs text-muted">Estimated duration ≈ <span class="num text-fg">{{ fmtDuration(estimate) }}</span>. Min settle below 240 s biases gains low on real hardware.</p>
+          <p v-if="lowLoad" class="mt-1 text-xs text-warn">
+            CPU load is only {{ fmt(recentLoad ?? 0) }} % now: start a steady load first, or the model will be flagged unusable.
+          </p>
+          <p v-if="smallStep" class="mt-1 text-xs text-warn">Step below 20 % gives sub-degree changes; the model will be flagged unusable.</p>
           <div class="mt-4 flex items-center gap-3">
             <button class="btn btn-primary" :disabled="!valid || live.mode === 'emergency'" @click="start">Start learning</button>
             <span v-if="!valid" class="text-xs text-hot">Check values: base 20–60, step 10–50, base+step ≤ 100, min ≤ max settle.</span>
@@ -152,6 +171,12 @@ const dutyTrace = computed<Series[]>(() => Array.from({ length: live.fanCount },
           <select v-model.number="socket" class="input w-auto"><option v-for="s in selected.data.sockets" :key="s" :value="s - 1">CPU{{ s }}</option></select>
         </template>
         <StepResponse :steps="selected.data.steps" :socket="socket" />
+        <div v-if="selected.data.quality?.warnings?.length" class="mt-3 rounded-lg border border-warn/50 px-3 py-2 text-xs">
+          <div class="mb-1 font-semibold text-warn">Model #{{ selected.id }} quality warnings (not used automatically)</div>
+          <ul class="list-disc space-y-0.5 pl-4 text-muted">
+            <li v-for="(w, i) in selected.data.quality.warnings" :key="i">{{ w }}</li>
+          </ul>
+        </div>
       </Card>
 
       <Card title="Model history">

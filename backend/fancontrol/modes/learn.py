@@ -38,6 +38,15 @@ POOL_MIN_DELTA_C = 0.6
 DEFAULT_TAU_S = 60.0
 TAU_MIN_S, TAU_MAX_S = 10.0, 300.0
 
+# Model quality gate. Any failed check becomes a warning, and a model with warnings
+# is never activated for Optimized automatically. Thresholds are in degC because the
+# limit is the sensor: coretemp reports whole degrees.
+QG_MIN_DOMINANT_C = 1.5   # strongest fan must move each CPU at least this much
+QG_MAX_HEATING_C = 0.5    # a fan "heating" a CPU by more than this = noise > signal
+QG_MAX_REF_DRIFT_C = 1.0  # reference before vs after one step must agree this well
+QG_MIN_STEP_PCT = 20      # smaller steps give sub-degree changes
+QG_MIN_LOAD_PCT = 25.0    # near idle, fan effects are too small to measure
+
 
 @dataclass
 class LearnParams:
@@ -51,7 +60,9 @@ class LearnParams:
     window_s: float = 60.0
     # Max temperature drift over the window (coretemp resolution is 1 C).
     drift_band_c: float = 0.8
-    sweep_levels: list[int] = field(default_factory=lambda: [20, 30, 40, 50, 60, 70, 80, 90, 100])
+    # Descending, so Learn ends at low duty: the next mode then starts quiet instead of
+    # at 100 % (with a poor model, Optimized took minutes to come down from there).
+    sweep_levels: list[int] = field(default_factory=lambda: [100, 90, 80, 70, 60, 50, 40, 30, 20])
     sweep_hold_s: float = 20.0
 
     def estimate_s(self, fans: int) -> float:
@@ -264,6 +275,45 @@ class LearnMode:
             out.append((b - (a + c) / 2) / self.params.step_pct)
         return out
 
+    def _quality_warnings(self, steps: list[list[dict[str, Any]]], loads: list[float]) -> list[str]:
+        """Checks that the measured fan effects are larger than the measurement noise.
+
+        On a real R720 at ~10 % load, a 10 % step moved the CPUs by ~0.3 degC while the
+        reference drifted ~3 degC: the model was noise, yet it had no warning and
+        Optimized ran the fans at ~70 % with the CPUs 5-10 degC below target.
+        """
+        p, n_s, n_f = self.params, self._socket_count, self._fan_count
+        out: list[str] = []
+        mean_load = statistics.fmean(loads) if loads else 0.0
+        if mean_load < QG_MIN_LOAD_PCT:
+            out.append(f"CPU load was only {mean_load:.0f}% during Learn; at idle the fans change CPU "
+                       f"temperature too little to measure. Run Learn under a steady load "
+                       f"(e.g. stress-ng at 50-70%)")
+        if p.step_pct < QG_MIN_STEP_PCT:
+            out.append(f"Step size {p.step_pct}% is too small for 1 degC sensors; use at least {QG_MIN_STEP_PCT}%")
+        for s in range(n_s):
+            deltas = [steps[i][s]["delta_c"] for i in range(n_f)]
+            strongest = min(deltas)
+            if strongest > -QG_MIN_DOMINANT_C:
+                out.append(f"CPU{s + 1}: strongest fan changed it by only {abs(strongest):.1f} degC "
+                           f"(need >= {QG_MIN_DOMINANT_C} degC); the fan effects are below sensor noise")
+            heating = [(i, d) for i, d in enumerate(deltas) if d > QG_MAX_HEATING_C]
+            if heating:
+                fans = ", ".join(f"fan {i + 1} (+{d:.1f})" for i, d in heating)
+                out.append(f"CPU{s + 1}: {fans} appeared to heat it, which is impossible: "
+                           f"noise is larger than the fan effect")
+        for i in range(n_f):
+            trio = self._pair(i)
+            if trio is None:
+                continue
+            pre, _, post = trio
+            for s in range(n_s):
+                a, c = self._tail_mean(pre, s), self._tail_mean(post, s)
+                if a is not None and c is not None and abs(a - c) > QG_MAX_REF_DRIFT_C:
+                    out.append(f"CPU{s + 1}: temperature drifted {abs(a - c):.1f} degC around the fan {i + 1} "
+                               f"test (load or room changed); that fan's result is unreliable")
+        return out
+
     def analyze(self, inlet_c: float | None = None) -> ThermalModel:
         """Build the model. CPU-heavy (curve fits): call from a worker thread."""
         p = self.params
@@ -319,6 +369,7 @@ class LearnMode:
             warnings.append("Some phases hit the settle timeout before temperatures were steady")
         if len(set(fan_map)) != n_f:
             warnings.append("Fan index to RPM sensor mapping is ambiguous")
+        warnings += self._quality_warnings(steps, loads)
         tau_s = []
         for s in range(n_s):
             pf = fit_tau_pooled(pooled[s])

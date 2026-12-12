@@ -18,8 +18,12 @@ Each tick:
   2. Target per socket rises with load: target_idle at idle -> target_load busy.
   3. Solve   min  sum_i (rpm_i(u_i) / 1000)^5          (acoustic power ~ rpm^5)
              s.t. c + G u <= target,  min_pct <= u_i <= 100        (SLSQP)
-  4. Guard rails: when predictions have proven unreliable, or a socket is well
-     above target, never run quieter than the Curve mode would.
+  4. Guard rails, with the Curve mode's duty as reference:
+       socket well above target      -> not quieter than curve
+       predictions proven unreliable -> exactly the curve
+       every socket below target-2C  -> not louder than curve (until one reaches target)
+     So a wrong model can cost cooling headroom or quietness only within the curve's
+     envelope, and the safety layer still overrides everything.
 Safety rules and slew limits are applied by the engine afterwards, as for any mode.
 """
 
@@ -46,6 +50,8 @@ OBS_KC = 0.05
 TREND_WINDOW_S = 60.0
 CONFIDENCE_FLOOR = 0.5
 HOT_MARGIN_C = 4.0
+# All sockets this far below target -> never louder than the curve (until one reaches target).
+COOL_MARGIN_C = 2.0
 
 
 def load_target(load_pct: float, idle: float, busy: float) -> float:
@@ -68,6 +74,7 @@ class OptimizedMode:
         self._c: np.ndarray | None = None  # observer offset
         self._hist: deque[tuple[float, np.ndarray]] = deque()
         self._last_u: np.ndarray | None = None
+        self._cool = False  # all sockets below target - COOL_MARGIN_C (with hysteresis)
         self.tracker = PredictionTracker(self.model.sockets) if self.model else None
         self.last_info: dict = {}
 
@@ -123,14 +130,26 @@ class OptimizedMode:
         # 3. Optimise.
         u_opt, status = self._solve(model, G, c, targets, cfg.safety.min_pct)
 
-        # 4. Guard rails.
+        # 4. Guard rails. The curve is the proven baseline; the model may only beat it
+        # where it is trusted, and may only be louder than it when a CPU needs cooling.
         conf = tracker.confidence()
         note = None
         hot = bool(np.any(T > targets + HOT_MARGIN_C))
-        if conf < CONFIDENCE_FLOOR or hot:
+        if np.any(T >= targets):
+            self._cool = False
+        elif np.all(T < targets - COOL_MARGIN_C):
+            self._cool = True  # hysteresis: stays set until a socket reaches its target
+        if hot:
             u_opt = np.maximum(u_opt, curve_pct)
-            note = "socket well above target; not quieter than curve" if hot else \
-                "model predictions unreliable; not quieter than curve"
+            note = "socket well above target; not quieter than curve"
+        elif conf < CONFIDENCE_FLOOR:
+            # A model that mispredicts cannot be trusted in either direction.
+            u_opt = np.full(n_f, float(curve_pct))
+            note = "model predictions unreliable; following curve"
+        elif self._cool:
+            # Every CPU is below target: there is no reason to be louder than the curve.
+            # (A wrong model once held fans at ~70 % here, with the CPUs at 45-50 degC.)
+            u_opt = np.minimum(u_opt, curve_pct)
 
         pcts = [int(math.ceil(x - 0.25)) for x in u_opt]  # round, biased up (cooler)
         preds = c + G @ np.array(pcts, dtype=float)
