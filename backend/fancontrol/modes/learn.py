@@ -8,7 +8,8 @@ from fancontrol.modes.base import EngineContext, ModeDecision, ModeName
 
 class LearnMode:
     name: ModeName = "learn"
-    available = False
+    def unavailable_reason(self) -> str | None:
+        return "not implemented yet"
 
     def on_enter(self, ctx: EngineContext) -> None:
         pass

@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS samples (
     value REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_samples_key_ts ON samples(key, ts);
+CREATE INDEX IF NOT EXISTS idx_samples_ts ON samples(ts);
 
 CREATE TABLE IF NOT EXISTS samples_1m (
     ts REAL NOT NULL,
@@ -115,8 +116,10 @@ class Storage:
         self._executor.shutdown(wait=True)
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self._path, check_same_thread=False)
+        conn = sqlite3.connect(self._path, check_same_thread=False, timeout=10)
         conn.row_factory = sqlite3.Row
+        # WAL + NORMAL: durable enough for telemetry, far fewer fsyncs on the host disk.
+        conn.execute("PRAGMA synchronous=NORMAL")
         return conn
 
     def _init_db(self) -> None:
@@ -150,7 +153,11 @@ class Storage:
     async def _flush_loop(self) -> None:
         while True:
             await asyncio.sleep(1.0)
-            await self.flush()
+            try:
+                await self.flush()
+            except Exception:
+                # Telemetry loss is acceptable; a dead flush loop (memory growth) is not.
+                logger.exception("sample flush failed; batch dropped")
 
     async def insert_event(
         self, level: str, source: str, message: str, data: dict[str, Any] | None = None
@@ -269,21 +276,31 @@ class Storage:
         return out
 
     async def query_scatter(
-        self, x_key: str, y_key: str, from_ts: float, to_ts: float
-    ) -> list[tuple[float, float]]:
-        def _q():
-            with self._connect() as conn:
-                cur = conn.execute(
-                    """
-                    SELECT x.value, y.value FROM samples x
-                    INNER JOIN samples y ON x.ts = y.ts
-                    WHERE x.key=? AND y.key=? AND x.ts>=? AND x.ts<=?
-                    """,
-                    (x_key, y_key, from_ts, to_ts),
-                )
-                return [(float(a), float(b)) for a, b in cur.fetchall()]
+        self, keys: list[str], from_ts: float, to_ts: float, max_points: int = 3000
+    ) -> list[list[float]]:
+        """Rows of [v(keys[0]), v(keys[1]), ...] for control ticks where all keys exist.
 
-        return await self._run(_q)
+        The engine writes every key of one tick with the same timestamp, so an
+        exact-ts self-join pairs values without interpolation.
+        """
+        def _q():
+            joins = " ".join(
+                f"INNER JOIN samples s{i} ON s{i}.ts = s0.ts AND s{i}.key = ?" for i in range(1, len(keys))
+            )
+            cols = ", ".join(f"s{i}.value" for i in range(len(keys)))
+            sql = (
+                f"SELECT {cols} FROM samples s0 {joins} "
+                "WHERE s0.key = ? AND s0.ts >= ? AND s0.ts <= ? ORDER BY s0.ts"
+            )
+            params = [*keys[1:], keys[0], from_ts, to_ts]
+            with self._connect() as conn:
+                return [list(map(float, r)) for r in conn.execute(sql, params).fetchall()]
+
+        rows = await self._run(_q)
+        if len(rows) > max_points:
+            step = len(rows) / max_points
+            rows = [rows[int(i * step)] for i in range(max_points)]
+        return rows
 
     @staticmethod
     def _downsample(points: list[HistoryPoint], max_points: int) -> list[HistoryPoint]:
@@ -301,67 +318,52 @@ class Storage:
         while True:
             await asyncio.sleep(60)
             try:
-                await self._rollup_minute()
+                await self.rollup(time.time())
             except Exception:
-                logger.exception("minute rollup failed")
-            if int(time.time()) % 3600 < 60:
-                try:
-                    await self._rollup_hour()
-                except Exception:
-                    logger.exception("hour rollup failed")
+                logger.exception("rollup failed")
 
-    async def _rollup_minute(self) -> None:
-        now = time.time()
-        bucket = int(now // 60) * 60 - 60
+    async def rollup(self, now: float) -> None:
+        """Aggregate every *complete* bucket not yet rolled up.
 
-        def _do():
-            with self._connect() as conn:
-                cur = conn.execute(
-                    """
-                    SELECT key, avg(value), min(value), max(value)
-                    FROM samples WHERE ts>=? AND ts<?
-                    GROUP BY key
-                    """,
-                    (bucket, bucket + 60),
-                )
-                rows = [(bucket, k, a, mn, mx) for k, a, mn, mx in cur.fetchall()]
-                if rows:
-                    conn.executemany(
-                        "INSERT INTO samples_1m(ts,key,avg,min,max) VALUES (?,?,?,?,?)",
-                        rows,
-                    )
-                    conn.commit()
+        Progress is derived from the newest row already in the target table, so
+        sleep drift, restarts or downtime never skip or double-count a bucket.
+        """
+        await self._run(self._rollup_table, "samples", "samples_1m", 60, now,
+                        "avg(value), min(value), max(value)")
+        await self._run(self._rollup_table, "samples_1m", "samples_1h", 3600, now,
+                        "avg(avg), min(min), max(max)")
 
-        await self._run(_do)
-
-    async def _rollup_hour(self) -> None:
-        now = time.time()
-        bucket = int(now // 3600) * 3600 - 3600
-
-        def _do():
-            with self._connect() as conn:
-                cur = conn.execute(
-                    """
-                    SELECT key, avg(avg), min(min), max(max)
-                    FROM samples_1m WHERE ts>=? AND ts<?
-                    GROUP BY key
-                    """,
-                    (bucket, bucket + 3600),
-                )
-                rows = [(bucket, k, a, mn, mx) for k, a, mn, mx in cur.fetchall()]
-                if rows:
-                    conn.executemany(
-                        "INSERT INTO samples_1h(ts,key,avg,min,max) VALUES (?,?,?,?,?)",
-                        rows,
-                    )
-                    conn.commit()
-
-        await self._run(_do)
+    def _rollup_table(self, src: str, dst: str, size: int, now: float, aggs: str) -> None:
+        end = int(now // size) * size  # start of the current, still-open bucket
+        with self._connect() as conn:
+            last = conn.execute(f"SELECT max(ts) FROM {dst}").fetchone()[0]
+            if last is not None:
+                start = int(last) + size
+            else:
+                first = conn.execute(f"SELECT min(ts) FROM {src}").fetchone()[0]
+                if first is None:
+                    return
+                start = int(first // size) * size
+            if start >= end:
+                return
+            conn.execute(
+                f"""
+                INSERT INTO {dst}(ts, key, avg, min, max)
+                SELECT CAST(ts / ? AS INTEGER) * ?, key, {aggs}
+                FROM {src} WHERE ts >= ? AND ts < ?
+                GROUP BY CAST(ts / ? AS INTEGER), key
+                """,
+                (size, size, start, end, size),
+            )
+            conn.commit()
 
     async def _retention_loop(self) -> None:
         while True:
-            await asyncio.sleep(86400)
-            await self._prune()
+            try:
+                await self._prune()
+            except Exception:
+                logger.exception("retention prune failed")
+            await asyncio.sleep(6 * 3600)
 
     async def _prune(self) -> None:
         now = time.time()

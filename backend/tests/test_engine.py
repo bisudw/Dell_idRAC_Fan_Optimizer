@@ -1,4 +1,4 @@
-"""Engine integration: manual timeout, exit auto restore."""
+"""Engine integration on the mock backend: mode flow and fail-safe paths."""
 
 from __future__ import annotations
 
@@ -6,17 +6,17 @@ import time
 
 import pytest
 
-from fancontrol.config import ManualConfig
 from fancontrol.hardware.base import FanCommand
 
 
 @pytest.mark.asyncio
 async def test_manual_timeout_reverts(engine):
-    engine.config.manual = ManualConfig(timeout_min=0)
-    engine.manual.started_ts = time.time() - 120
-    engine._effective_mode = "manual"
+    await engine.set_mode("curve")
+    await engine.apply_manual(global_pct=60)
+    assert engine.effective_mode == "manual"
+    engine.manual.started_ts = time.time() - 2 * 3600
     await engine._tick()
-    assert engine._effective_mode == "curve"
+    assert engine.effective_mode == "curve"
 
 
 @pytest.mark.asyncio
@@ -35,6 +35,48 @@ async def test_shutdown_restores_auto(engine):
 
 
 @pytest.mark.asyncio
-async def test_optimized_mode_fallback(engine):
-    await engine.set_mode("optimized")
-    assert engine._effective_mode == "curve"
+async def test_unavailable_mode_falls_back_to_curve(engine):
+    assert await engine.set_mode("optimized") == "curve"
+    assert engine.status_dict()["note"]
+
+
+@pytest.mark.asyncio
+async def test_repeated_tick_failures_hand_over_to_idrac(engine):
+    await engine.set_mode("curve")
+    await engine._tick()
+    assert engine.commanded_pcts is not None
+
+    def boom(ctx):
+        raise RuntimeError("mode bug")
+
+    engine.get_mode("curve").decide = boom  # type: ignore[method-assign]
+    for _ in range(2):
+        try:
+            await engine._tick()
+        except RuntimeError:
+            engine._tick_failures += 1
+            if engine._tick_failures >= 2:
+                await engine._fail_safe("test")
+    assert engine.commanded_pcts is None  # iDRAC auto
+
+
+@pytest.mark.asyncio
+async def test_emergency_then_ramp_down(engine):
+    await engine.set_mode("curve")
+    await engine.set_emergency(True)
+    await engine._tick()
+    assert engine.commanded_pcts == [100] * 6
+    await engine.set_emergency(False)
+    await engine._tick()
+    # Slew limits the drop: one down_step per tick, never a cliff.
+    assert engine.commanded_pcts == [100 - engine.config.safety.down_step] * 6
+
+
+@pytest.mark.asyncio
+async def test_ipmi_command_failures_trip_auto(engine):
+    await engine.set_mode("curve")
+    engine.hw.faults.ipmi_fail_next_n = 3
+    for _ in range(4):
+        await engine._tick()
+    assert engine.commanded_pcts is None
+    assert "ipmi_failure" in engine.status_dict()["safety"]

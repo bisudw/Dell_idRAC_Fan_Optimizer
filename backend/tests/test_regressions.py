@@ -92,13 +92,13 @@ def test_ipmi_parse_fans_empty_on_failure():
 
 @pytest.mark.asyncio
 async def test_stale_fan_data_trips_ipmi_auto_under_manual():
-    mon = SafetyMonitor(SafetyConfig(stale_after_s=5))
+    mon = SafetyMonitor(SafetyConfig(stale_after_s=5, fan_stale_after_s=30))
     now = time.time()
     snap = SensorSnapshot(
         ts=now,
         sockets=[SocketReading(socket=0, temp_c=55.0, temp_ts=now)],
         fans=[FanReading(rpm=4000)] * 6,
-        fans_ts=now - 20,
+        fans_ts=now - 40,
     )
     d = await mon.evaluate(
         snap, ipmi_failures=0, commanded_pcts=[40] * 6, emergency_ui_active=False, now=now

@@ -32,6 +32,11 @@ TEMP_SDR_RE = re.compile(
 PWR_SDR_RE = re.compile(r"Pwr Consumption.*\|\s*([\d.]+)\s*Watts", re.IGNORECASE)
 
 
+def _clamp_pct(pct: int) -> int:
+    """Final guard before a value reaches the BMC: 0x00..0x64 only."""
+    return max(0, min(100, int(pct)))
+
+
 @dataclass
 class _HwmonCoretemp:
     """Cached sysfs layout for one coretemp hwmon instance (one CPU package)."""
@@ -66,6 +71,8 @@ class IpmiBackend:
         self._cpu_root = sysfs_cpu_root or Path("/sys/devices/system/cpu")
         self._coretemp_dirs: list[_HwmonCoretemp] = []
         self._cpu_to_socket: dict[int, int] = {}
+        self._sdr_args: list[str] = []  # ["-S", cache] once the SDR cache exists
+        self._last_auto_ts = 0.0
 
     @property
     def consecutive_fan_cmd_failures(self) -> int:
@@ -78,36 +85,62 @@ class IpmiBackend:
             return
         self._discover_coretemp()
         self._discover_cpu_topology()
+        if not self._coretemp_dirs:
+            logger.warning("coretemp not found (modprobe coretemp?); using slower IPMI CPU temps")
         info = await self._run_ipmi("mc", "info")
         if info:
             for line in info.splitlines():
                 if "Firmware Revision" in line:
                     logger.info("iDRAC firmware: %s", line.strip())
+        await self._prepare_sdr_cache()
         ok = await self._probe_fan_raw()
         if not ok:
             self.fan_control_supported = False
             logger.error("Raw fan commands not supported; staying in iDRAC auto only")
 
+    async def _prepare_sdr_cache(self) -> None:
+        """Dump the SDR repository once so later `sdr type` reads skip the slow scan."""
+        path = self._cfg.sdr_cache_path
+        if not path:
+            return
+        out = await self._run_ipmi("sdr", "dump", path)
+        if out is not None and Path(path).is_file():
+            self._sdr_args = ["-S", path]
+            logger.info("Using SDR cache %s", path)
+        else:
+            logger.warning("SDR cache unavailable; using live SDR reads")
+
     async def shutdown(self) -> None:
-        await self._set_idrac_auto()
+        if self.fan_control_supported:
+            await self._set_idrac_auto(force=True)
 
     def restore_auto_sync(self) -> None:
         """Crash/atexit path — must not use asyncio."""
         if self._sync_auto_restored:
             return
         self._sync_auto_restored = True
+        self._manual_mode = False
+        self._auto_sync_cmd()
+
+    def _auto_sync_cmd(self) -> bool:
+        """Blocking `raw 0x30 0x30 0x01 0x01` (iDRAC auto). Returns success."""
         if sys.platform != "linux":
-            return
+            return False
         try:
-            subprocess.run(
+            res = subprocess.run(
                 [self._cfg.ipmitool, "raw", "0x30", "0x30", "0x01", "0x01"],
                 timeout=IPMI_TIMEOUT_S,
                 capture_output=True,
                 check=False,
             )
-            logger.info("sync restore: iDRAC auto")
         except Exception:
             logger.exception("sync restore to iDRAC auto failed")
+            return False
+        if res.returncode != 0:
+            logger.error("sync restore to iDRAC auto failed: exit %s", res.returncode)
+            return False
+        logger.info("sync restore: iDRAC auto")
+        return True
 
     def _discover_cpu_topology(self) -> None:
         if not self._cpu_root.is_dir():
@@ -207,10 +240,11 @@ class IpmiBackend:
 
     async def read_slow(self) -> PartialSnapshot:
         ts = time.time()
-        async with self._ipmi_lock:
-            fan_out = await self._run_ipmi("sdr", "type", "fan")
-            temp_out = await self._run_ipmi("sdr", "type", "temperature")
-            pwr_out = await self._run_ipmi("sdr", "type", "current")
+        # Lock per call, not across all three: a fan command must be able to slip in
+        # between slow SDR reads instead of waiting up to 3 x IPMI_TIMEOUT_S.
+        fan_out = await self._run_ipmi(*self._sdr_args, "sdr", "type", "fan")
+        temp_out = await self._run_ipmi(*self._sdr_args, "sdr", "type", "temperature")
+        pwr_out = await self._run_ipmi(*self._sdr_args, "sdr", "type", "current")
 
         fans: list[FanReading] | None = None
         fans_ts: float | None = None
@@ -232,8 +266,7 @@ class IpmiBackend:
         power = self._parse_power(pwr_out or "") if pwr_out else None
         power_ts = ts if power is not None else None
         if power is None:
-            async with self._ipmi_lock:
-                dcmi = await self._run_ipmi("dcmi", "power", "reading")
+            dcmi = await self._run_ipmi("dcmi", "power", "reading")
             if dcmi:
                 m = re.search(r"Instantaneous power reading:\s*([\d.]+)", dcmi)
                 if m:
@@ -308,7 +341,8 @@ class IpmiBackend:
         return None
 
     async def apply_command(self, cmd: FanCommand) -> None:
-        if not self.fan_control_supported and cmd.kind != "idrac_auto":
+        if not self.fan_control_supported:
+            # We never took control, so iDRAC is already in charge; nothing to send.
             return
         try:
             if cmd.kind == "idrac_auto":
@@ -322,15 +356,20 @@ class IpmiBackend:
                 assert cmd.fan_pcts is not None
                 await self._set_per_fan(cmd.fan_pcts)
             self._failures = 0
-            self._last_cmd_ts = time.time()
         except Exception:
             self._failures += 1
             raise
 
-    async def _set_idrac_auto(self) -> None:
+    async def _set_idrac_auto(self, *, force: bool = False) -> None:
+        # Safety holds auto for many ticks; re-sending every tick would only compete
+        # with sensor reads for the IPMI lock. Re-assert every 30 s in case something
+        # else (another tool, an iDRAC reset) switched the BMC back to manual.
+        if not force and not self._manual_mode and time.time() - self._last_auto_ts < 30.0:
+            return
         await self._raw_fan_mode(auto=True)
         self._manual_mode = False
         self._last_fan_pcts = None
+        self._last_auto_ts = time.time()
 
     async def _set_global_pct(self, pct: int) -> None:
         if not self._manual_mode:
@@ -350,6 +389,7 @@ class IpmiBackend:
             for i, p in enumerate(pcts):
                 await self._raw_set_fan(i, p)
             self._last_fan_pcts = list(pcts)
+            self._last_cmd_ts = time.time()
 
     def _should_send(self, pcts: list[int]) -> bool:
         if self._last_fan_pcts is None or self._last_fan_pcts != pcts:
@@ -357,14 +397,20 @@ class IpmiBackend:
         return (time.time() - self._last_cmd_ts) >= 30.0
 
     async def _probe_fan_raw(self) -> bool:
+        """Check raw fan commands work by switching manual on and straight back to auto."""
+        out = await self._run_ipmi("raw", "0x30", "0x30", "0x01", "0x00")
+        if out is None:
+            return False
+        self._manual_mode = True
         try:
-            async with self._ipmi_lock:
-                out = await self._run_ipmi("raw", "0x30", "0x30", "0x01", "0x00")
-            if out is None:
-                return False
-            await self._set_idrac_auto()
+            await self._set_idrac_auto(force=True)
             return True
         except Exception:
+            # Manual was enabled but auto could not be restored: try the sync path
+            # so the BMC is not left holding whatever speed it had.
+            logger.exception("probe: restoring iDRAC auto failed")
+            self._auto_sync_cmd()
+            self._manual_mode = False
             return False
 
     async def _raw_fan_mode(self, *, auto: bool) -> None:
@@ -373,19 +419,23 @@ class IpmiBackend:
             await self._exec_ipmi("raw", "0x30", "0x30", "0x01", flag)
 
     async def _raw_set_all(self, pct: int) -> None:
-        hx = f"0x{pct:02x}"
+        hx = f"0x{_clamp_pct(pct):02x}"
         async with self._ipmi_lock:
             await self._exec_ipmi("raw", "0x30", "0x30", "0x02", "0xff", hx)
 
     async def _raw_set_fan(self, index: int, pct: int) -> None:
-        hx_fan = f"0x0{index}"
-        hx_pct = f"0x{pct:02x}"
+        if not 0 <= index < self.fan_count:
+            raise ValueError(f"fan index {index} out of range")
+        hx_fan = f"0x{index:02x}"
+        hx_pct = f"0x{_clamp_pct(pct):02x}"
         async with self._ipmi_lock:
             await self._exec_ipmi("raw", "0x30", "0x30", "0x02", hx_fan, hx_pct)
 
     async def _run_ipmi(self, *args: str) -> str | None:
+        """Run a read-only ipmitool call under the IPMI lock; None on failure."""
         try:
-            return await self._exec_ipmi(*args)
+            async with self._ipmi_lock:
+                return await self._exec_ipmi(*args)
         except Exception as e:
             logger.warning("ipmitool %s failed: %s", args, e)
             return None

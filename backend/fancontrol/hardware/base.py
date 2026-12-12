@@ -17,6 +17,9 @@ class SocketReading:
     # Set only when a fresh package/coretemp (or IPMI fallback) read succeeded.
     temp_ts: float | None = None
 
+    def copy(self) -> SocketReading:
+        return SocketReading(self.socket, self.temp_c, self.core_max_c, self.load_pct, self.temp_ts)
+
 
 @dataclass
 class FanReading:

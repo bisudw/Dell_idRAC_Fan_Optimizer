@@ -1,9 +1,9 @@
-"""WebSocket live stream: tick every 1s + events."""
+"""WebSocket live stream: one `tick` per second plus `event` messages."""
 
 from __future__ import annotations
 
-import asyncio
 import logging
+from typing import Callable
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
@@ -11,31 +11,25 @@ from fancontrol.engine import Engine
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter()
-
 
 async def _ws_loop(ws: WebSocket, engine: Engine) -> None:
     await ws.accept()
-    event_q = engine.subscribe_events()
+    queue = engine.subscribe_events()
     try:
+        # Send the current state immediately so the dashboard renders without waiting.
+        if engine.broadcast.payload:
+            await ws.send_json({"type": "tick", **engine.broadcast.payload})
         while True:
-            if engine.broadcast.payload:
-                await ws.send_json({"type": "tick", **engine.broadcast.payload})
-            try:
-                evt = await asyncio.wait_for(event_q.get(), timeout=1.0)
-                await ws.send_json(evt)
-            except TimeoutError:
-                if engine.broadcast.payload:
-                    await ws.send_json({"type": "tick", **engine.broadcast.payload})
+            await ws.send_json(await queue.get())
     except WebSocketDisconnect:
         pass
+    except Exception:
+        logger.debug("websocket closed", exc_info=True)
     finally:
-        if event_q in engine.broadcast.listeners:
-            engine.broadcast.listeners.remove(event_q)
+        engine.unsubscribe_events(queue)
 
 
-def attach_ws(router: APIRouter, get_engine) -> None:
+def attach_ws(router: APIRouter, get_engine: Callable[[], Engine]) -> None:
     @router.websocket("/ws")
     async def websocket_endpoint(ws: WebSocket) -> None:
-        engine: Engine = get_engine()
-        await _ws_loop(ws, engine)
+        await _ws_loop(ws, get_engine())
