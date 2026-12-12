@@ -93,9 +93,9 @@ sudo ./deploy/install.sh
 
 **Update:** `git pull && sudo ./deploy/install.sh`. Code, dashboard and Python
 packages are replaced; the database is kept. If your `/etc/fancontrol/config.toml`
-differs from the new default, the installer shows the diff and asks **Keep**
-(default, also used when there is no terminal) or **Replace** (old file backed up
-as `config.toml.bak-<date>`). Skip the question with `--keep-config` or `--replace-config`.
+differs from the new default, the installer shows the diff and asks
+*Replace config with the new default? (yes/no)*. **yes** backs up your file as
+`config.toml.bak-<date>` and installs the new default; **no** keeps your config.
 
 One Python service on port 8080 serves the dashboard, the REST API (`/api`),
 the WebSocket (`/ws`) and Prometheus metrics (`/metrics`). After changing the

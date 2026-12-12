@@ -2,7 +2,6 @@
 # Install the R720 fan controller on the server itself (in-band IPMI).
 #
 #   sudo ./deploy/install.sh            # from the repository root
-#   sudo ./deploy/install.sh --keep-config | --replace-config   # no config prompt
 #
 # Layout:
 #   /opt/fancontrol/src        copy of this repository (backend + docs)
@@ -14,17 +13,6 @@
 #
 # Re-running the script upgrades code and keeps config + database.
 set -euo pipefail
-
-# Existing config on re-run: ask (default), or decide up front for scripted runs.
-CONFIG_CHOICE=""
-for arg in "$@"; do
-  case "$arg" in
-    --keep-config)    CONFIG_CHOICE=keep ;;
-    --replace-config) CONFIG_CHOICE=replace ;;
-    -h|--help) echo "usage: sudo $0 [--keep-config | --replace-config]"; exit 0 ;;
-    *) echo "unknown option: $arg (see --help)" >&2; exit 2 ;;
-  esac
-done
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PREFIX=/opt/fancontrol
@@ -115,24 +103,32 @@ if [ ! -f "$ETC/config.toml" ]; then
 elif cmp -s "$NEW_CFG" "$ETC/config.toml"; then
   say "$ETC/config.toml is already up to date"
 else
-  choice="$CONFIG_CHOICE"
-  if [ -z "$choice" ]; then
-    say "Your $ETC/config.toml differs from the new default:"
-    echo "    (- your config   + new default)"
-    diff -u "$ETC/config.toml" "$NEW_CFG" | tail -n +3 | sed 's/^/    /' || true
-    echo
-    echo "  [K] Keep your config (recommended if you tuned temperatures/curve)"
-    echo "  [R] Replace with the new default (your file is backed up first)"
-    # Read from the terminal even if stdin is piped; with no terminal (scripted run)
-    # or no answer in 120 s the read fails and the config is kept, never replaced.
-    ans=""
-    if (: </dev/tty) 2>/dev/null; then
-      read -r -t 120 -p "  Keep or Replace? [K/r] (default K in 120 s): " ans </dev/tty || ans=""
-      echo
-    fi
-    case "$ans" in [Rr]*) choice=replace ;; *) choice=keep ;; esac
+  say "Your $ETC/config.toml differs from the new default:"
+  echo "    (- your config   + new default)"
+  diff -u "$ETC/config.toml" "$NEW_CFG" | tail -n +3 | sed 's/^/    /' || true
+  echo
+  echo "  yes = replace with the new default (your file is backed up first)"
+  echo "  no  = keep your config (choose this if you tuned temperatures/curve)"
+  # Ask until the user types yes or no. Read from the terminal even if stdin is
+  # piped; with no terminal at all, keep the config (never replace silently).
+  ans=""
+  if (: </dev/tty) 2>/dev/null; then
+    exec 3</dev/tty  # open once; every answer is read from this one stream
+    while :; do
+      # EOF (Ctrl-D / terminal closed) keeps the config.
+      read -r -u 3 -p "  Replace config with the new default? (yes/no): " ans || { echo; ans=no; break; }
+      case "${ans,,}" in
+        y|yes) ans=yes; break ;;
+        n|no)  ans=no;  break ;;
+        *)     echo "  Please type yes or no." ;;
+      esac
+    done
+    exec 3<&-
+  else
+    warn "no terminal to ask: keeping existing config"
+    ans=no
   fi
-  if [ "$choice" = replace ]; then
+  if [ "$ans" = yes ]; then
     BAK="$ETC/config.toml.bak-$(date +%Y%m%d-%H%M%S)"
     cp -a "$ETC/config.toml" "$BAK"
     install_new_cfg
