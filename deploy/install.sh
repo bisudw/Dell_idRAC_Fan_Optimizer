@@ -77,14 +77,11 @@ say "Creating virtualenv"
 "$PREFIX/venv/bin/pip" install -q "$PREFIX/src/backend"
 
 # --------------------------------------------------------------- frontend
-say "Installing dashboard"
-if [ ! -f "$REPO/frontend/dist/index.html" ]; then
-  if command -v npm >/dev/null; then
-    (cd "$REPO/frontend" && npm ci --no-audit --no-fund && npm run build)
-  else
-    die "frontend/dist missing and npm not installed: build it elsewhere (npm run build) and copy frontend/dist here"
-  fi
-fi
+# The prebuilt dashboard is committed in frontend/dist. The server never runs
+# npm or Node.js; the Python service hosts these static files on port 8080.
+say "Installing prebuilt dashboard"
+[ -f "$REPO/frontend/dist/index.html" ] \
+  || die "frontend/dist/index.html missing: use a full clone of the repository (the build is committed)"
 rm -rf "$PREFIX/web" && cp -a "$REPO/frontend/dist" "$PREFIX/web"
 
 # ----------------------------------------------------------------- config
