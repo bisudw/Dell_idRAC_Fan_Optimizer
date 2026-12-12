@@ -1,24 +1,294 @@
-"""Learn mode — phase 4 (stub)."""
+"""Learn mode: system identification by step tests.
+
+Sequence:
+  baseline     all fans at base_pct until CPU temps are steady
+  step i       fan i at base+step, others at base, until steady
+  recover i    all fans at base until steady (also the baseline for step i+1)
+  sweep        global 20..100 %, short holds, to fit PWM->RPM per fan
+Then `analyze()` turns the recording into a ThermalModel.
+
+G[s][i] uses the average of the steady temperature before *and* after step i as
+reference, which cancels slow drift (inlet temperature, background load).
+Safety rules stay active; any safety override aborts the run (the engine calls
+`abort()`), because 100 % or iDRAC-driven fans would corrupt the measurement.
+"""
 
 from __future__ import annotations
 
+import logging
+import statistics
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+
 from fancontrol.hardware.base import FanCommand
+from fancontrol.model.thermal import ThermalModel, fit_rpm_curve, fit_step
 from fancontrol.modes.base import EngineContext, ModeDecision, ModeName
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class LearnParams:
+    base_pct: int = 30
+    step_pct: int = 30
+    # A first-order response is only ~98 % complete after 4 tau; R720 package
+    # temperatures have tau ~ 30-70 s, so anything shorter biases every gain low
+    # (the steadiness test alone cannot tell a slow tail from sensor noise).
+    min_settle_s: float = 240.0
+    max_settle_s: float = 600.0
+    window_s: float = 60.0
+    # Max temperature drift over the window (coretemp resolution is 1 C).
+    drift_band_c: float = 0.8
+    sweep_levels: list[int] = field(default_factory=lambda: [20, 30, 40, 50, 60, 70, 80, 90, 100])
+    sweep_hold_s: float = 20.0
+
+    def estimate_s(self, fans: int) -> float:
+        """Rough duration for the progress bar."""
+        settle = (self.min_settle_s + self.max_settle_s) / 2
+        return settle * (1 + 2 * fans) + self.sweep_hold_s * len(self.sweep_levels)
+
+
+@dataclass
+class Phase:
+    kind: str  # baseline | step | recover | sweep
+    fan: int | None = None
+    level: int | None = None
+    started: float = 0.0
+    ended: float = 0.0
+    timed_out: bool = False
+    samples: list[tuple[float, list[float], list[int], list[float]]] = field(default_factory=list)
+    # (t, socket temps, fan rpms, socket loads)
 
 
 class LearnMode:
     name: ModeName = "learn"
+
+    def __init__(self) -> None:
+        self.params = LearnParams()
+        self.state = "idle"  # idle | running | done | aborted | analyzing | failed
+        self.message = ""
+        self.phases: list[Phase] = []
+        self._plan: list[Phase] = []
+        self._fan_count = 0
+        self._socket_count = 0
+        self._start_ts = 0.0
+        self._now = 0.0
+        self.result: ThermalModel | None = None
+
+    # ------------------------------------------------------------ lifecycle
     def unavailable_reason(self) -> str | None:
-        return "not implemented yet"
+        return None
+
+    def configure(self, params: LearnParams) -> None:
+        self.params = params
 
     def on_enter(self, ctx: EngineContext) -> None:
-        pass
+        self._fan_count = ctx.fan_count
+        self._socket_count = len(ctx.snap.sockets) or 2
+        p = self.params
+        self._plan = [Phase("baseline")]
+        for i in range(self._fan_count):
+            self._plan += [Phase("step", fan=i), Phase("recover", fan=i)]
+        self._plan += [Phase("sweep", level=lv) for lv in p.sweep_levels]
+        self.phases = []
+        self.result = None
+        self.state = "running"
+        self.message = "Baseline: waiting for steady temperatures"
+        self._start_ts = ctx.now
+        self._now = ctx.now
+        self._begin_next(ctx.now)
 
     def on_exit(self) -> None:
-        pass
+        if self.state == "running":
+            self.abort("mode changed")
 
+    def abort(self, reason: str) -> None:
+        if self.state == "running":
+            self.state = "aborted"
+            self.message = f"Aborted: {reason}"
+            logger.warning("learn aborted: %s", reason)
+
+    # --------------------------------------------------------------- decide
     def decide(self, ctx: EngineContext) -> ModeDecision:
-        return ModeDecision(
-            command=FanCommand(kind="noop"),
-            note="Learn mode not yet available",
+        self._now = ctx.now
+        if self.state != "running" or not self.phases:
+            return ModeDecision(command=FanCommand(kind="global_pct", global_pct=self.params.base_pct),
+                                note=self.message, bypass_slew=True)
+        ph = self.phases[-1]
+        temps = [s.temp_c for s in ctx.snap.sockets]
+        if all(t is not None for t in temps) and ctx.snap.fans_ts is not None:
+            ph.samples.append((ctx.now, [float(t) for t in temps],  # type: ignore[arg-type]
+                               [f.rpm for f in ctx.snap.fans], [s.load_pct for s in ctx.snap.sockets]))
+        if self._phase_complete(ph, ctx.now):
+            ph.ended = ctx.now
+            if not self._begin_next(ctx.now):
+                self.state = "done"
+                self.message = "Measurements complete; analysing"
+        return ModeDecision(command=self._command(self.phases[-1]), note=self.message, bypass_slew=True)
+
+    def _command(self, ph: Phase) -> FanCommand:
+        p = self.params
+        if ph.kind == "sweep":
+            return FanCommand(kind="global_pct", global_pct=int(ph.level or p.base_pct))
+        pcts = [p.base_pct] * self._fan_count
+        if ph.kind == "step" and ph.fan is not None:
+            pcts[ph.fan] = min(100, p.base_pct + p.step_pct)
+        return FanCommand(kind="per_fan", fan_pcts=pcts)
+
+    def _begin_next(self, now: float) -> bool:
+        if not self._plan:
+            return False
+        ph = self._plan.pop(0)
+        ph.started = now
+        self.phases.append(ph)
+        if ph.kind == "step":
+            self.message = f"Step test: fan {ph.fan + 1} raised"  # type: ignore[operator]
+        elif ph.kind == "recover":
+            self.message = f"Recovering after fan {ph.fan + 1}"  # type: ignore[operator]
+        elif ph.kind == "sweep":
+            self.message = f"RPM sweep at {ph.level}%"
+        return True
+
+    def _phase_complete(self, ph: Phase, now: float) -> bool:
+        p = self.params
+        elapsed = now - ph.started
+        if ph.kind == "sweep":
+            return elapsed >= p.sweep_hold_s
+        if elapsed >= p.max_settle_s:
+            ph.timed_out = True
+            return True
+        return elapsed >= p.min_settle_s and self._steady(ph, now)
+
+    def _steady(self, ph: Phase, now: float) -> bool:
+        """Steady when the fitted drift over the last window is below the band."""
+        win = [s for s in ph.samples if s[0] >= now - self.params.window_s]
+        if len(win) < 5 or win[-1][0] - win[0][0] < self.params.window_s * 0.8:
+            return False
+        t = np.array([s[0] for s in win])
+        for sock in range(len(win[0][1])):
+            y = np.array([s[1][sock] for s in win])
+            slope = np.polyfit(t - t[0], y, 1)[0]
+            if abs(slope) * self.params.window_s > self.params.drift_band_c:
+                return False
+        return True
+
+    # ------------------------------------------------------------- progress
+    def status_payload(self) -> dict[str, Any]:
+        total = 1 + 2 * self._fan_count + len(self.params.sweep_levels)
+        done = max(0, len(self.phases) - 1) if self.state == "running" else len(self.phases)
+        cur = self.phases[-1] if self.phases else None
+        return {
+            "state": self.state,
+            "message": self.message,
+            "phase": cur.kind if cur else None,
+            "fan": cur.fan if cur else None,
+            "progress": min(1.0, done / total) if total else 0.0,
+            "elapsed_s": self._now - self._start_ts if self.phases else 0.0,
+            "estimate_s": self.params.estimate_s(self._fan_count),
+            "partial_G": self.partial_gains(),
+        }
+
+    def partial_gains(self) -> list[list[float | None]]:
+        """G from completed step/recover pairs so far, for the live heatmap."""
+        out: list[list[float | None]] = [[None] * self._fan_count for _ in range(self._socket_count)]
+        for i in range(self._fan_count):
+            g = self._gain_for_fan(i)
+            if g is not None:
+                for s in range(self._socket_count):
+                    out[s][i] = g[s]
+        return out
+
+    # ------------------------------------------------------------- analysis
+    def _tail_mean(self, ph: Phase, idx: int, which: int = 1) -> float | None:
+        """Mean of the last `window_s` of a phase for socket temps (which=1) or rpms (which=2)."""
+        if not ph.samples:
+            return None
+        end = ph.samples[-1][0]
+        vals = [s[which][idx] for s in ph.samples if s[0] >= end - self.params.window_s]
+        return float(statistics.fmean(vals)) if vals else None
+
+    def _pair(self, fan: int) -> tuple[Phase, Phase, Phase] | None:
+        """(pre, step, post) phases for fan `fan`, if all three finished."""
+        for k, ph in enumerate(self.phases):
+            if ph.kind == "step" and ph.fan == fan and k + 1 < len(self.phases) and k >= 1:
+                post = self.phases[k + 1]
+                if post.kind == "recover" and post.ended:
+                    return self.phases[k - 1], ph, post
+        return None
+
+    def _gain_for_fan(self, fan: int) -> list[float] | None:
+        trio = self._pair(fan)
+        if trio is None:
+            return None
+        pre, step, post = trio
+        out = []
+        for s in range(self._socket_count):
+            a, b, c = self._tail_mean(pre, s), self._tail_mean(step, s), self._tail_mean(post, s)
+            if a is None or b is None or c is None:
+                return None
+            out.append((b - (a + c) / 2) / self.params.step_pct)
+        return out
+
+    def analyze(self, inlet_c: float | None = None) -> ThermalModel:
+        """Build the model. CPU-heavy (curve fits): call from a worker thread."""
+        p = self.params
+        n_s, n_f = self._socket_count, self._fan_count
+        G = [[0.0] * n_f for _ in range(n_s)]
+        steps: list[list[dict[str, Any]]] = []
+        fan_map: list[int] = []
+        taus: list[list[float]] = [[] for _ in range(n_s)]
+        for i in range(n_f):
+            trio = self._pair(i)
+            if trio is None:
+                raise ValueError(f"missing step data for fan {i + 1}")
+            pre, step, post = trio
+            fits = []
+            for s in range(n_s):
+                a, b, c = self._tail_mean(pre, s), self._tail_mean(step, s), self._tail_mean(post, s)
+                ref = (a + c) / 2  # type: ignore[operator]
+                t = np.array([x[0] for x in step.samples])
+                y = np.array([x[1][s] for x in step.samples])
+                fit = fit_step(t, y, p.step_pct, ref, b)  # type: ignore[arg-type]
+                G[s][i] = min(0.0, fit.gain)  # a fan can't heat a CPU; positive = noise
+                if fit.tau_s and fit.r2 and fit.r2 > 0.6 and fit.gain < -0.01:
+                    taus[s].append(fit.tau_s)
+                fits.append({**fit.__dict__, "timed_out": step.timed_out})
+            steps.append(fits)
+            # The RPM sensor that rose most during this step belongs to IPMI fan i.
+            rise = [(self._tail_mean(step, f, 2) or 0) - (self._tail_mean(pre, f, 2) or 0) for f in range(n_f)]
+            fan_map.append(int(np.argmax(rise)))
+
+        sweep_pcts: list[float] = []
+        sweep_rpm: list[list[float]] = [[] for _ in range(n_f)]
+        for ph in self.phases:
+            if ph.kind == "sweep" and ph.samples:
+                half = ph.samples[len(ph.samples) // 2:]
+                sweep_pcts.append(float(ph.level or 0))
+                for f in range(n_f):
+                    sweep_rpm[f].append(float(statistics.fmean(s[2][fan_map[f]] for s in half)))
+        rpm_fit = [fit_rpm_curve(sweep_pcts, sweep_rpm[f]) for f in range(n_f)]
+
+        loads = [sum(s[3]) / len(s[3]) for ph in self.phases if ph.kind != "sweep" for s in ph.samples]
+        load_std = statistics.pstdev(loads) if len(loads) > 1 else 0.0
+        warnings = []
+        if load_std > 10:
+            warnings.append(f"CPU load varied a lot during learning (std {load_std:.0f}%); results may be noisy")
+        if any(ph.timed_out for ph in self.phases):
+            warnings.append("Some phases hit the settle timeout before temperatures were steady")
+        if len(set(fan_map)) != n_f:
+            warnings.append("Fan index to RPM sensor mapping is ambiguous")
+        return ThermalModel(
+            sockets=n_s,
+            fans=n_f,
+            G=G,
+            tau_s=[float(np.median(t)) if t else 60.0 for t in taus],
+            base_pct=p.base_pct,
+            rpm_fit=rpm_fit,
+            fan_map=fan_map,
+            inlet_c=inlet_c,
+            quality={"load_std": load_std, "mean_load": statistics.fmean(loads) if loads else None,
+                     "warnings": warnings, "duration_s": self._now - self._start_ts},
+            steps=steps,
         )
