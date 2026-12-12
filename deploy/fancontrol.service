@@ -1,0 +1,36 @@
+[Unit]
+Description=Dell R720 intelligent fan controller (dashboard on :8080)
+Documentation=file:///opt/fancontrol/src/README.md
+After=network-online.target systemd-modules-load.service
+Wants=network-online.target
+# Never run together with the bash fallback: both would drive the fans.
+Conflicts=fancontrol-fallback.service
+# If this service keeps crashing (restart limit hit), hand over to the proven
+# bash curve controller instead of leaving fans wherever they were.
+OnFailure=fancontrol-fallback.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/var/lib/fancontrol
+Environment=FANCONTROL_WEB=/opt/fancontrol/web
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/fancontrol/venv/bin/python -m fancontrol --config /etc/fancontrol/config.toml
+# Belt and braces: whatever way the process ended (clean stop, crash, kill -9),
+# give the fans back to iDRAC automatic control.
+ExecStopPost=-/usr/bin/ipmitool raw 0x30 0x30 0x01 0x01
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+
+# Hardening (needs /dev/ipmi0, /sys hwmon read, its own state dir).
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/fancontrol
+
+[Install]
+WantedBy=multi-user.target

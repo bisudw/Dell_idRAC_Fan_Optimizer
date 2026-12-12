@@ -72,9 +72,12 @@ def attach_routes(api: APIRouter, get_engine: Callable[[], Engine]) -> None:
         }
 
     @api.get("/scatter")
-    async def scatter(x: str, y: str, c: str | None = None,
+    async def scatter(x: str, y: str, c: str | None = None, extra: str | None = None,
                       from_ts: float | None = None, to_ts: float | None = None) -> dict:
-        keys = _check_keys(",".join(k for k in (x, y, c) if k))
+        """Rows of [x, y, c?, *extra] joined on tick timestamp."""
+        keys = _check_keys(",".join(k for k in (x, y, c, extra) if k))
+        if len(keys) > 6:
+            raise HTTPException(400, "at most 6 keys")
         to_ts = to_ts or time.time()
         from_ts = from_ts or (to_ts - 3600)
         pts = await get_engine().storage.query_scatter(keys, from_ts, to_ts)
@@ -175,6 +178,13 @@ def attach_routes(api: APIRouter, get_engine: Callable[[], Engine]) -> None:
     async def models() -> dict:
         return {"models": await get_engine().storage.list_models()}
 
+    @api.get("/models/{model_id}")
+    async def model_by_id(model_id: int) -> dict:
+        row = await get_engine().storage.get_model(model_id)
+        if row is None:
+            raise HTTPException(404, "no such model")
+        return row
+
     @api.post("/models/{model_id}/activate")
     async def activate(model_id: int) -> dict:
         try:
@@ -210,10 +220,10 @@ def attach_routes(api: APIRouter, get_engine: Callable[[], Engine]) -> None:
             raise HTTPException(404, "no such experiment")
         return row
 
-    @api.post("/experiments/cancel")
-    async def cancel_experiment() -> dict:
+    @api.post("/experiments/{exp_id}/cancel")
+    async def cancel_experiment(exp_id: int) -> dict:
         eng = get_engine()
-        if not eng.experiments.running:
-            raise HTTPException(409, "no experiment running")
+        if not eng.experiments.running or eng.experiments.exp_id != exp_id:
+            raise HTTPException(409, "that experiment is not running")
         eng.experiments.cancel("cancelled by operator", restore=True)
         return {"ok": True}

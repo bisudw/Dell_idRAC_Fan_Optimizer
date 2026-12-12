@@ -114,7 +114,8 @@ def test_model_and_experiment_endpoints(app):
         exp_id = r.json()["id"]
         assert client.post("/api/experiments", json=spec).status_code == 409
         assert client.get("/api/experiments").json()["running"]["id"] == exp_id
-        assert client.post("/api/experiments/cancel").status_code == 200
+        assert client.post(f"/api/experiments/{exp_id + 1}/cancel").status_code == 409
+        assert client.post(f"/api/experiments/{exp_id}/cancel").status_code == 200
         for _ in range(50):
             row = client.get(f"/api/experiments/{exp_id}").json()
             if row["ended_ts"]:

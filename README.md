@@ -1,0 +1,162 @@
+# Dell R720 Intelligent Fan Controller
+
+Statistics-based fan control for a Dell PowerEdge R720 (iDRAC7, 6 fans, 2 sockets).
+It learns **which fan cools which CPU**, then runs the **quietest fan mix that keeps
+each CPU at its target**, with a live instrument-cluster dashboard.
+
+`fan-control.sh` (the original bash curve) is kept unchanged and is installed as an
+automatic fallback service.
+
+---
+
+## Features
+
+| Area | What you get |
+|---|---|
+| Modes | iDRAC auto · Curve (same maths as `fan-control.sh`) · **Optimized** (model-based) · Manual (auto-revert) · Learn · Emergency (100 %) |
+| Learning | Step test per fan → influence matrix G (°C per % duty), time constants, PWM→RPM fit |
+| Optimizer | Disturbance observer + constrained minimisation of fan noise; target rises with load; falls back to the curve when predictions are unreliable |
+| Safety | Stale data, over-temperature, IPMI failure and fan failure overrides; slew limits; min duty; fail-safe on crashes; restore iDRAC auto on every exit path |
+| Dashboard | Cockpit (analog gauges), Live (synced zoomable charts), Analysis (temp-vs-RPM scatter, PWM→RPM, influence heatmap, curve editor), Learn, Compare (A/B experiments), Manual, Events, Settings; dark/light, mobile |
+| Ops | SQLite history with rollups, Prometheus `/metrics`, webhook alerts, systemd units |
+
+## Safety design (read this first)
+
+Priority order, evaluated every control tick (2 s), before any mode runs:
+
+1. **No fresh CPU temperature** (older than `stale_after_s`) → iDRAC auto.
+2. **Any CPU ≥ `emergency_at`** (85 °C) → all fans 100 %.
+3. **Any CPU ≥ `auto_at`** (75 °C) → iDRAC auto until all CPUs ≤ `back_at` (68 °C).
+4. **Repeated IPMI command failures** → iDRAC auto, retry after `ipmi_retry_s`.
+5. **Fan stalled** while commanded → 100 %. **Fan data stale** while we own the fans → iDRAC auto.
+6. Mode output is clamped to `min_pct` and slew-limited (`up_step` / `down_step`).
+
+Fail-safes outside the loop:
+
+- Two consecutive control-loop exceptions → iDRAC auto.
+- Process exit (normal, signal, crash) → iDRAC auto via lifespan shutdown, `atexit`,
+  and systemd `ExecStopPost=ipmitool raw 0x30 0x30 0x01 0x01`.
+- Service crash-looping → systemd starts `fancontrol-fallback.service` (the original bash curve).
+- Settings are validated (ranges, ordering, cross-checks) before they are stored; a bad
+  value is rejected at the API instead of crashing the loop.
+- The optimizer is never quieter than the curve while its prediction confidence is < 50 %
+  or a CPU is more than 4 °C over target.
+
+## Quick start on Windows (simulator)
+
+Needs Python ≥ 3.11 and Node ≥ 20.
+
+```powershell
+# Backend (mock hardware, thermal simulator)
+cd backend
+python -m venv .venv
+.venv\Scripts\pip install -e .[dev]
+.venv\Scripts\python -m fancontrol --config config.example.toml
+```
+
+```powershell
+# Dashboard: dev server with hot reload on http://localhost:5173 (proxies /api and /ws to :8080)
+cd frontend
+npm install
+npm run dev
+```
+
+Or build once (`npm run build`) and open http://localhost:8080 — the backend serves `frontend/dist`.
+
+Tips:
+
+- Set `sim_speed = 20.0` in a copy of the config to make the simulator 20× faster
+  (Learn with min/max settle 30/60 s then finishes in ~15 min).
+- Manual page → *Simulator workload* fixes the simulated CPU load.
+- If `npm install` fails with `UNABLE_TO_VERIFY_LEAF_SIGNATURE` (antivirus/proxy TLS
+  inspection), run `$env:NODE_USE_SYSTEM_CA = "1"` first so Node trusts the Windows
+  certificate store. Do not disable `strict-ssl`.
+
+Tests:
+
+```powershell
+cd backend; .venv\Scripts\python -m pytest -q
+cd frontend; npm run build      # includes vue-tsc type check
+```
+
+## Install on the R720 (Linux, in-band IPMI)
+
+```bash
+# On a workstation (or on the server if it has Node): build the dashboard
+cd frontend && npm ci && npm run build
+
+# Copy the repository to the server, then:
+sudo ./deploy/install.sh
+```
+
+The installer:
+
+- Installs `ipmitool` and the Python venv.
+- Loads `ipmi_si`, `ipmi_devintf` and `coretemp`.
+- Probes raw fan control.
+- Copies everything to `/opt/fancontrol`.
+- Writes `/etc/fancontrol/config.toml` with `backend = "ipmi"`. An existing config is kept.
+- Enables `fancontrol.service`.
+
+The dashboard runs on `http://<server>:8080/`. There is no authentication, so keep it on a trusted LAN.
+
+```bash
+journalctl -u fancontrol -f              # live log
+systemctl stop fancontrol                # stop → fans return to iDRAC auto
+systemctl start fancontrol-fallback      # run the original bash curve instead
+ipmitool raw 0x30 0x30 0x01 0x01         # emergency: give fans back to iDRAC by hand
+```
+
+> iDRAC7 firmware **3.30.30.30 and later blocks raw fan commands**. The installer
+> detects this; the dashboard then shows a banner and runs monitor-only.
+
+## First run: learning the server
+
+1. Let the server idle or run a steady load. Learn needs stable conditions.
+2. Open **Learn** and start with the defaults (base 30 %, step 30 %, settle 240–600 s).
+   It takes about 1.5 h on the real machine. All safety rules stay active; a safety
+   override aborts the run.
+3. When the model is clean (no warnings), the controller switches to **Optimized**
+   automatically. If there are warnings, it stays on Curve and you decide.
+4. Use **Compare** to run Curve vs Optimized A/B (e.g. 2 × 20 min, repeats 2) and
+   check noise, temperatures and power side by side.
+
+## How the optimizer works (short)
+
+- **Model:** steady-state temperature per socket `T_ss = c + G·u`. Here `u` is the
+  per-fan duty, `G` comes from Learn, and `c` is an offset tracked online by a
+  disturbance observer. The observer absorbs load, inlet temperature and model error.
+- **Target:** per socket, from `target_idle` at 0 % load to `target_load` at 100 % load,
+  capped at `auto_at − margin`.
+- **Solve:** minimise Σ(rpm/1000)^5, a loudness proxy that heavily penalises one fast
+  fan, subject to `c + G·u ≤ target` and `min_pct ≤ u ≤ 100`.
+- **Validate:** each prediction is checked about 120 s later. Confidence drops if
+  predictions miss, and then the curve becomes the floor.
+
+In the simulator it runs **2–5 dB quieter than the curve** at the same or lower temperatures.
+
+## Configuration
+
+See [`backend/config.example.toml`](backend/config.example.toml). Most values can
+also be changed live on the **Settings** page. Those changes are stored as overrides
+in the database and validated against the file config.
+
+## API
+
+- REST under `/api`: `status`, `history`, `scatter`, `mode`, `manual`, `emergency`,
+  `settings`, `events`, `learn/*`, `model`, `models`, `experiments`, `sim/load`.
+- WebSocket `/ws`: a 1 Hz `tick` plus `event` messages.
+- Prometheus metrics at `/metrics`.
+
+Full description: [`docs/SPEC.md`](docs/SPEC.md).
+
+## Layout
+
+```
+fan-control.sh        original bash controller (unchanged; fallback service)
+backend/fancontrol/   FastAPI app, engine, safety, modes, models, storage
+backend/tests/        pytest suite (mock hardware)
+frontend/             Vue 3 + Vite + TypeScript + Tailwind + D3 dashboard
+deploy/               systemd units and install.sh
+docs/SPEC.md          design spec
+```

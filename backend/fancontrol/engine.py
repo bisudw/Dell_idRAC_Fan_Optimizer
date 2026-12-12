@@ -613,6 +613,7 @@ class Engine:
         return {
             "mode": self._effective_mode,
             "requested_mode": self._requested_mode,
+            "manual_previous": self.manual.previous_mode,
             "note": self._status_note,
             "safety": [f.value for f in self.safety.state.flags if f != SafetyFlag.OK] or ["ok"],
             "last_trip": self.safety.state.last_trip_message,

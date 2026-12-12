@@ -1,0 +1,16 @@
+[Unit]
+Description=Dell R720 bash fan curve (fallback for fancontrol.service)
+After=systemd-modules-load.service
+Conflicts=fancontrol.service
+
+[Service]
+Type=simple
+User=root
+# The original fan-control.sh, unmodified. Its EXIT trap restores iDRAC auto.
+ExecStart=/bin/bash /opt/fancontrol/fan-control.sh
+ExecStopPost=-/usr/bin/ipmitool raw 0x30 0x30 0x01 0x01
+Restart=always
+RestartSec=5
+
+# No [Install] section on purpose: never enabled at boot. Started by
+# fancontrol.service OnFailure=, or by hand: systemctl start fancontrol-fallback
