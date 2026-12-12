@@ -1,0 +1,45 @@
+[server]
+host = "0.0.0.0"
+port = 8080
+
+[hardware]
+backend = "mock"   # use "ipmi" on the real R720
+ipmitool = "ipmitool"
+fan_count = 6
+socket_count = 2
+sim_speed = 1.0
+
+[intervals]
+fast_s = 1.0
+slow_s = 3.0
+control_s = 2.0
+
+[safety]
+auto_at = 75
+back_at = 68
+emergency_at = 85
+stale_after_s = 10
+min_pct = 15
+up_step = 5
+down_step = 3
+
+[curve]
+points = "45:18 55:22 65:26 70:36 74:48"
+
+[optimizer]
+target_idle = 55
+target_load = 68
+margin = 4
+
+[manual]
+timeout_min = 60
+
+[storage]
+# Local dev (Windows-friendly). Production typically uses /var/lib/fancontrol/fancontrol.db
+path = "./fancontrol.db"
+
+[alerts]
+webhook_url = ""
+
+[startup]
+mode = "curve"
